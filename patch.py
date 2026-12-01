@@ -508,6 +508,15 @@ def _load_config(force: bool = False) -> dict:
         "probe_4k_dv": _as_bool(settings.get("probe_4k_dv"), DEFAULT_PROBE_4K_DV),
         "probe_delay_ms": _as_int(
             settings.get("probe_delay_ms"), DEFAULT_PROBE_DELAY_MS),
+        "episode_mode": _episode_mode(
+            _as_bool(settings.get("enrich_episodes"), DEFAULT_ENRICH_EPISODES),
+            settings.get("episode_mode")),
+        "episode_played_days": _clamp_int(
+            settings.get("episode_played_days"), DEFAULT_EPISODE_PLAYED_DAYS,
+            1, MAX_EPISODE_PLAYED_DAYS),
+        "episode_ahead": _clamp_int(
+            settings.get("episode_ahead"), DEFAULT_EPISODE_AHEAD,
+            1, MAX_EPISODE_AHEAD),
     }
     with _cfg_lock:
         _cfg_cache = cfg
@@ -2476,7 +2485,8 @@ def enrich_status(cfg=None):
                     else -(-(measure + dv_checks) // cfg["probe_limit"])),
                 # Disclosure, not a guard: a big wanted set is legitimate, but
                 # how many nights it takes should never be a surprise.
-                "nights": estimate_nights(per_account, cfg)})
+                "nights": estimate_nights(per_account, cfg,
+                                          ahead=_episode_load(cfg))})
     return out
 
 
@@ -3499,11 +3509,26 @@ def probe_movies_impl(limit=None, delay=None, heartbeat=None, skip_accounts=None
 
     # allow_oversized=False: here the limit is a SAFETY ceiling, not a target.
     chosen = take_whole_movies(per_movie, limit, allow_oversized=False)
+    _measure_chosen(chosen, dv_ids, stats, store_probe, now_iso, has_capacity,
+                    heartbeat=heartbeat, delay=delay)
+    logger.info("[VOD-MERGE] stream probe: %s", stats)
+    return stats
+
+
+def _measure_chosen(chosen, dv_ids, stats, store, now_iso, has_capacity,
+                    heartbeat=None, delay=0):
+    """Measure the chosen copies, one lane per provider login.
+
+    Shared by movies and episodes. Only two things differ between them: which
+    copies are chosen, and where a measurement is stored (`store`). The
+    breaker, the busy check before every probe, bad-stream strikes and holds
+    are the same for both, and so is every counter in `stats`.
+    """
+    lock = threading.Lock()
     per_account = {}
     consecutive = {}
     deferred_errors = {}
     held_why = {}
-    lock = threading.Lock()
 
     def probe_lane(_login, rels):
         """Probe one provider LOGIN's copies, one at a time. Lanes run side by
@@ -3626,7 +3651,7 @@ def probe_movies_impl(limit=None, delay=None, heartbeat=None, skip_accounts=None
             if outcome != "error":
                 props = rel.custom_properties or {}
                 if outcome == "full":
-                    props = store_probe(props, parsed)
+                    props = store(props, parsed)
                 _stamp_own(props, probe={"at": now_iso, "got": outcome})
                 rel.custom_properties = props
                 try:
@@ -3670,8 +3695,824 @@ def probe_movies_impl(limit=None, delay=None, heartbeat=None, skip_accounts=None
                 "[VOD-MERGE] could not store held probe for rel=%s", rel.id)
 
     stats["per_account"] = per_account
-    logger.info("[VOD-MERGE] stream probe: %s", stats)
+
+
+# --------------------------------------------------------------------------- #
+# Episode enrichment (1.6.0)
+# --------------------------------------------------------------------------- #
+# The same measuring as movies, pointed at TV episodes. Most providers describe
+# their episodes; one that does not leaves VOD Preferences comparing a known
+# copy against an unknown one, and an unknown copy can be anything -- including
+# a 4K Dolby Vision copy nobody can see until something measures it.
+#
+# WHICH EPISODES. Every episode of every watched show is far too many to
+# measure, so the default ("tailored") scope is what is about to be watched:
+#
+#   * shows played recently: the next few episodes after the furthest one
+#     reached, read from VOD Preferences' public played-shows record;
+#   * shows airing now: their latest season, read from VOD Episode Sweep's
+#     public `airing` field. After a one-time catch-up that is just each
+#     week's new episodes.
+#
+# Each source is optional and read-only. Without one, that part of the scope
+# is empty; without both, nothing runs. The "whole watchlist" scope covers
+# every episode of every show episode_sweep watches, in step across shows from
+# season 1, with recently played shows still first -- a long queue the user
+# chooses knowingly. Like the wanted set for movies, scope FAILS CLOSED: a
+# missing or unreadable signal never widens to "everything".
+#
+# WHERE THE RESULT GOES. Into the standard fields core itself serves for an
+# episode -- `info.info.video` / `.audio` on the copy, which is what
+# `get_series_info` hands to clients and what any ranking plugin reads -- only
+# filling what the provider left out. No reader needs to know this plugin
+# exists. Our own `ffprobe_info` and `vod_merge` keys are bookkeeping.
+#
+# THE CATCH. An episode refresh REPLACES a copy's `custom_properties` wholesale
+# (`batch_process_episodes`, unlike the movie path, which merges), and the
+# Episode row's as well. Refreshes happen daily for watched shows and whenever
+# a show is opened. So anything written there is gone by the next refresh --
+# unless it is carried across it. `patched_batch_process_episodes` does that:
+# it notes which of the show's copies hold our data before core runs and puts
+# it back afterward, through the same fill-a-gap rule, so a provider that
+# starts describing a copy wins automatically. If the data is lost some other
+# way, the copy just looks unmeasured again and is measured again: the cost of
+# a loss is one probe, never a wrong ranking.
+
+EPISODE_MODE_OFF = "off"
+EPISODE_MODE_TAILORED = "tailored"
+EPISODE_MODE_WATCHLIST = "watchlist"
+EPISODE_MODES = (EPISODE_MODE_OFF, EPISODE_MODE_TAILORED, EPISODE_MODE_WATCHLIST)
+# The switch is its own setting ("Enrich wanted episodes", off: opt-in like
+# everything else here); the "episode_mode" setting only picks the scope.
+DEFAULT_ENRICH_EPISODES = False
+EPISODE_SCOPES = (EPISODE_MODE_TAILORED, EPISODE_MODE_WATCHLIST)
+DEFAULT_EPISODE_SCOPE = EPISODE_MODE_TAILORED
+DEFAULT_EPISODE_PLAYED_DAYS = 14
+DEFAULT_EPISODE_AHEAD = 5
+MAX_EPISODE_AHEAD = 50
+MAX_EPISODE_PLAYED_DAYS = 60                # the played record keeps 60 days
+
+# Other plugins' PUBLIC, read-only rows (documented in their READMEs).
+PLAYED_CORE_KEY = "dispatcharr_vod_preferences_played"
+SWEEP_WATCHLIST_CORE_KEY = "dispatcharr_vod_episode_sweep_watchlist"
+# The airing field is rewritten by every daily sweep; older than this, sweeps
+# have stopped and it no longer describes what is airing. A day plus slack.
+AIRING_MAX_AGE_S = 60 * 3600
+
+# Signal states, as status reports them.
+SIG_OK = "ok"
+SIG_MISSING = "missing"
+SIG_STALE = "stale"
+SIG_UNKNOWN = "unknown version"
+SIG_UNUSED = "not used"
+
+# Copies loaded per query when scanning the scope. The scan reads three small
+# JSON paths per copy, not the whole stored payload.
+EPISODE_SCAN_CHUNK = 2000
+
+
+def _episode_mode(enabled, scope):
+    """The effective mode: off unless the switch is on, else the chosen scope
+    (anything unrecognized, including a stale "off", reads as the default)."""
+    if not enabled:
+        return EPISODE_MODE_OFF
+    v = str(scope or "").strip().lower()
+    return v if v in EPISODE_SCOPES else DEFAULT_EPISODE_SCOPE
+
+
+def _clamp_int(value, default, lo, hi):
+    return max(lo, min(hi, _as_int(value, default)))
+
+
+def parse_played(value, now_epoch, days):
+    """Pure. VOD Preferences' played-shows row -> ({series_id: (max_season,
+    max_episode, ts)} for shows played within `days`, state).
+
+    "Next N" counts from the FURTHEST episode reached, so a rewatch of an
+    earlier one does not send the window backward.
+    """
+    if not isinstance(value, dict):
+        return None, SIG_MISSING
+    if value.get("version") != 1:
+        return None, SIG_UNKNOWN
+    series = value.get("series")
+    if not isinstance(series, dict):
+        return None, SIG_MISSING
+    cutoff = now_epoch - max(1, days) * 86400
+    out = {}
+    for sid, entry in series.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            sid_i = int(sid)
+            ts = float(entry.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if ts < cutoff:
+            continue
+        season, episode = entry.get("max_season"), entry.get("max_episode")
+        if season is None or episode is None:
+            season, episode = entry.get("season"), entry.get("episode")
+        try:
+            out[sid_i] = (int(season), int(episode), ts)
+        except (TypeError, ValueError):
+            continue
+    return out, SIG_OK
+
+
+def parse_airing(value, now_epoch, include_soon, max_age=AIRING_MAX_AGE_S):
+    """Pure. VOD Episode Sweep's watchlist row -> (set of airing series ids,
+    state). "soon" counts only with `include_soon`."""
+    if not isinstance(value, dict):
+        return None, SIG_MISSING
+    airing = value.get("airing")
+    if not isinstance(airing, dict):
+        return None, SIG_MISSING
+    if airing.get("v") != 1:
+        return None, SIG_UNKNOWN
+    try:
+        at = float(airing.get("at"))
+    except (TypeError, ValueError):
+        return None, SIG_MISSING
+    if now_epoch - at > max_age:
+        return None, SIG_STALE
+    series = airing.get("series")
+    if not isinstance(series, dict):
+        return None, SIG_MISSING
+    wanted = {"airing", "soon"} if include_soon else {"airing"}
+    out = set()
+    for sid, state in series.items():
+        if state in wanted:
+            try:
+                out.add(int(sid))
+            except (TypeError, ValueError):
+                continue
+    return out, SIG_OK
+
+
+def parse_watchlist(value):
+    """Pure. VOD Episode Sweep's watchlist row -> (set of watched series ids,
+    state). Its `series` map is the durable watchlist its README documents."""
+    if not isinstance(value, dict):
+        return None, SIG_MISSING
+    series = value.get("series")
+    if not isinstance(series, dict):
+        return None, SIG_MISSING
+    out = set()
+    for sid in series:
+        try:
+            out.add(int(sid))
+        except (TypeError, ValueError):
+            continue
+    return out, SIG_OK
+
+
+def _numbered(episodes):
+    """Pure. (season, episode, key) tuples with real numbers, specials
+    (season 0) left out, in viewing order."""
+    out = []
+    for season, episode, key in episodes or ():
+        if isinstance(season, int) and isinstance(episode, int) and season > 0:
+            out.append((season, episode, key))
+    out.sort(key=lambda e: (e[0], e[1]))
+    return out
+
+
+def next_episodes(episodes, max_season, max_episode, n):
+    """Pure. Keys of the `n` episodes after (max_season, max_episode), across
+    season boundaries. Episodes the provider has not listed yet are simply
+    not there; they enter the window on a later night once listed."""
+    later = [e for e in _numbered(episodes) if (e[0], e[1]) > (max_season, max_episode)]
+    return [key for _s, _e, key in later[:max(0, n)]]
+
+
+def latest_season(episodes):
+    """Pure. Keys of the highest-numbered season's episodes, in order."""
+    numbered = _numbered(episodes)
+    if not numbered:
+        return []
+    top = numbered[-1][0]
+    return [key for s, _e, key in numbered if s == top]
+
+
+def every_episode(episodes):
+    """Pure. Keys of every numbered episode, from season 1 on."""
+    return [key for _s, _e, key in _numbered(episodes)]
+
+
+def walk_in_step(lists):
+    """Pure. Interleave per-show lists: everyone's first episode, then
+    everyone's second, and so on -- so a long show cannot hold up the rest."""
+    out = []
+    lists = [list(x) for x in lists if x]
+    i = 0
+    while lists:
+        nxt = []
+        for items in lists:
+            if i < len(items):
+                out.append(items[i])
+                nxt.append(items)
+        lists = [x for x in nxt if len(x) > i + 1]
+        i += 1
+    return out
+
+
+def plan_episode_order(played_lists, airing_lists=(), backlog_lists=()):
+    """Pure. One ordered, de-duplicated list of episode keys: played shows'
+    next episodes first (most recently played show first), then airing
+    shows' latest seasons, then the whole-watchlist backlog -- the last two
+    walked in step across shows."""
+    seen, out = set(), []
+    for key in ([k for lst in played_lists for k in lst]
+                + walk_in_step(airing_lists) + walk_in_step(backlog_lists)):
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _blank_block(value):
+    """An absent, empty or placeholder audio/video block reads as missing."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() in ("", "{}", "[]", "null")
+    return not value
+
+
+def episode_info_block(props):
+    """The per-copy detail core keeps for an episode: `info.info`."""
+    info = (props or {}).get("info")
+    inner = info.get("info") if isinstance(info, dict) else None
+    return inner if isinstance(inner, dict) else None
+
+
+def decide_episode_light(video, audio, mark, now_iso, check_dv,
+                         retry_days=PROBE_ERROR_RETRY_DAYS):
+    """Pure. -> "fill" | "dv" | None for one episode copy, from just the bits
+    the scan reads: its standard video block, whether it has audio, and our
+    probe mark. Same rules as movies: copies missing size or audio first;
+    4K copies with no Dolby Vision record checked after, when enabled; a probe
+    that answered is never repeated; an error waits out its retry window."""
+    described = (isinstance(video, dict) and video.get("width")
+                 and not _blank_block(audio))
+    if not described:
+        return "fill" if _probe_mark_decision(mark, now_iso, retry_days)[0] else None
+    if not check_dv or not is_4k_video(video) or video.get("side_data_list"):
+        return None
+    return "dv" if _probe_mark_decision(mark, now_iso, retry_days)[0] else None
+
+
+def decide_episode_probe(props, now_iso, check_dv=True):
+    """Pure. The full-payload form of `decide_episode_light`."""
+    inner = episode_info_block(props) or {}
+    own = (props or {}).get(OWN_PROPS_KEY)
+    mark = own.get("probe") if isinstance(own, dict) else None
+    return decide_episode_light(inner.get("video"), inner.get("audio"), mark,
+                                now_iso, check_dv)
+
+
+def store_episode_probe(props, parsed):
+    """Pure-ish: the episode twin of `store_probe`. Returns the mutated props.
+
+    The measurement is kept whole under our own `ffprobe_info`, and its video
+    and audio fill the standard `info.info` blocks only where the provider
+    left them out; a Dolby Vision record is added to a provider's own video
+    block when that block has none. Nothing a provider sent is changed. A
+    payload of a shape we do not recognize is left alone.
+    """
+    props[PROBE_KEY] = parsed
+    info = props.get("info")
+    if info is None:
+        info = {}
+    if not isinstance(info, dict):
+        return props
+    inner = info.get("info")
+    if inner is None or (not isinstance(inner, dict) and not inner):
+        inner = {}
+    if not isinstance(inner, dict):
+        return props
+    for key in ("video", "audio"):
+        if parsed.get(key) and _blank_block(inner.get(key)):
+            inner[key] = parsed[key]
+    measured = parsed.get("video")
+    existing = inner.get("video")
+    if (isinstance(measured, dict) and measured.get("side_data_list")
+            and isinstance(existing, dict) and not existing.get("side_data_list")):
+        existing["side_data_list"] = measured["side_data_list"]
+    info["info"] = inner
+    props["info"] = info
+    return props
+
+
+CARRIED_KEYS = (PROBE_KEY, OWN_PROPS_KEY)
+
+
+def carry_snapshot(rows):
+    """Pure. (stream_id, custom_properties) rows -> {stream_id: {our keys}}
+    for the copies that hold any of our data."""
+    out = {}
+    for stream_id, props in rows or ():
+        if not isinstance(props, dict):
+            continue
+        kept = {k: props[k] for k in CARRIED_KEYS if props.get(k)}
+        if kept:
+            out[str(stream_id)] = kept
+    return out
+
+
+def reapply_carried(props, saved):
+    """Pure-ish. Put our data back on a copy core just rewrote. -> (props,
+    changed). Whatever is on the copy now wins: a value core wrote, or our own
+    key if something wrote it in between. The measurement goes back through
+    `store_episode_probe`, so it only fills what the new payload left out."""
+    before = json.dumps(props, sort_keys=True, default=str)
+    props = dict(props) if isinstance(props, dict) else {}
+    own = saved.get(OWN_PROPS_KEY)
+    if isinstance(own, dict) and not isinstance(props.get(OWN_PROPS_KEY), dict):
+        props[OWN_PROPS_KEY] = own
+    parsed = props.get(PROBE_KEY) or saved.get(PROBE_KEY)
+    if isinstance(parsed, dict):
+        props = store_episode_probe(props, parsed)
+    return props, json.dumps(props, sort_keys=True, default=str) != before
+
+
+def _read_core_value(key):
+    """The value of a CoreSettings row, or None."""
+    try:
+        from core.models import CoreSettings
+        row = CoreSettings.objects.filter(key=key).values("value").first()
+    except Exception:
+        return None
+    if not row:
+        return None
+    value = row.get("value")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def episode_scope(cfg=None, now_epoch=None):
+    """-> {"mode", "played", "airing", "watchlist" (signal states),
+    "played_shows", "airing_shows", "watchlist_shows", "episodes" (ordered
+    Episode ids)}. Read-only."""
+    cfg = cfg or _load_config()
+    now = time.time() if now_epoch is None else now_epoch
+    mode = cfg["episode_mode"]
+    out = {"mode": mode, "played": SIG_UNUSED, "airing": SIG_UNUSED,
+           "watchlist": SIG_UNUSED, "played_shows": 0, "airing_shows": 0,
+           "watchlist_shows": 0, "episodes": []}
+    if mode == EPISODE_MODE_OFF:
+        return out
+
+    played, out["played"] = parse_played(
+        _read_core_value(PLAYED_CORE_KEY), now, cfg["episode_played_days"])
+    sweep_row = _read_core_value(SWEEP_WATCHLIST_CORE_KEY)
+    airing = backlog = None
+    if mode == EPISODE_MODE_TAILORED:
+        # Airing now only: a show due soon is still on the season before.
+        airing, out["airing"] = parse_airing(sweep_row, now, False)
+    else:
+        backlog, out["watchlist"] = parse_watchlist(sweep_row)
+    played = played or {}
+    airing = airing or set()
+    backlog = backlog or set()
+    out["played_shows"] = len(played)
+    out["airing_shows"] = len(airing)
+    out["watchlist_shows"] = len(backlog)
+    wanted = set(played) | airing | backlog
+    if not wanted:
+        return out
+
+    from apps.vod.models import Episode
+    by_series = {}
+    for eid, sid, season, number in (
+            Episode.objects.filter(series_id__in=list(wanted))
+            .values_list("id", "series_id", "season_number", "episode_number")
+            .iterator(chunk_size=5000)):
+        by_series.setdefault(sid, []).append((season, number, eid))
+
+    ahead = cfg["episode_ahead"]
+    played_lists = [
+        next_episodes(by_series.get(sid), season, number, ahead)
+        for sid, (season, number, _ts) in sorted(
+            played.items(), key=lambda kv: -kv[1][2])]
+    airing_lists = [latest_season(by_series.get(sid)) for sid in sorted(airing)]
+    backlog_lists = [every_episode(by_series.get(sid)) for sid in sorted(backlog)]
+    out["episodes"] = plan_episode_order(played_lists, airing_lists, backlog_lists)
+    return out
+
+
+def _scan_episode_copies(order, now_iso, check_dv):
+    """Yield (relation id, episode id, account id, kind, mark) for every copy
+    of the episodes in `order` that is due a probe, in `order`. Reads only the
+    standard video block, whether audio is present, and our probe mark."""
+    from django.db.models.fields.json import KeyTextTransform, KeyTransform
+    from apps.vod.models import M3UEpisodeRelation
+
+    inner = KeyTransform("info", KeyTransform("info", "custom_properties"))
+    for start in range(0, len(order), EPISODE_SCAN_CHUNK):
+        chunk = order[start:start + EPISODE_SCAN_CHUNK]
+        rank = {eid: i for i, eid in enumerate(chunk)}
+        rows = list(
+            M3UEpisodeRelation.objects.filter(episode_id__in=chunk)
+            .annotate(_v=KeyTransform("video", inner),
+                      _a=KeyTextTransform("audio", inner),
+                      _m=KeyTransform("probe", KeyTransform(OWN_PROPS_KEY,
+                                                            "custom_properties")))
+            .values_list("id", "episode_id", "m3u_account_id", "_v", "_a", "_m"))
+        rows.sort(key=lambda r: (rank.get(r[1], 0), r[0]))
+        for rid, eid, aid, video, audio, mark in rows:
+            if isinstance(video, str):
+                try:
+                    video = json.loads(video)
+                except ValueError:
+                    video = None
+            if isinstance(mark, str):
+                try:
+                    mark = json.loads(mark)
+                except ValueError:
+                    mark = None
+            kind = decide_episode_light(video, audio, mark, now_iso, check_dv)
+            if kind:
+                yield rid, eid, aid, kind, mark
+
+
+class _CopyRef:
+    """What the batching helpers need of a copy before it is loaded whole."""
+    __slots__ = ("id", "m3u_account_id", "m3u_account", "held")
+
+    def __init__(self, rid, account, held):
+        self.id, self.m3u_account, self.held = rid, account, held
+        self.m3u_account_id = getattr(account, "id", None)
+
+
+def _group_by_episode(items):
+    """Pure. (episode_id, item) pairs in order -> [(episode_id, [items])]."""
+    groups = []
+    for eid, item in items:
+        if groups and groups[-1][0] == eid:
+            groups[-1][1].append(item)
+        else:
+            groups.append((eid, [item]))
+    return groups
+
+
+def probe_episodes_impl(limit=None, delay=None, heartbeat=None, skip_accounts=None):
+    """Measure the due copies of the episodes in scope. Same budget, breaker,
+    busy and down checks, strikes and holds as `probe_movies_impl`; only the
+    choice of copies and where a result is stored differ."""
+    from django.utils import timezone
+
+    cfg = _load_config(force=True)
+    limit = cfg["probe_limit"] if limit is None else limit
+    delay = (cfg["probe_delay_ms"] if delay is None else delay) / 1000.0
+
+    stats = {"probed": 0, "gained": 0, "nothing": 0, "errors": 0,
+             "skipped": 0, "no_url": 0, "broken": [], "busy": [],
+             "dv_checked": 0, "dv_found": 0, "dv_no_fallback": 0}
+    if cfg["episode_mode"] == EPISODE_MODE_OFF:
+        stats["aborted"] = "episode enrichment is off"
+        return stats
+    if not cfg["probe_movies"]:
+        stats["aborted"] = "stream probing is off"
+        return stats
+
+    try:
+        has_capacity = _capacity_checker(_redis_client())
+    except Exception as exc:
+        stats["aborted"] = "cannot check whether providers are busy (%s)" % (exc,)
+        logger.warning("[VOD-MERGE] episode probing declined -- %s", stats["aborted"])
+        return stats
+
+    scope = episode_scope(cfg)
+    stats["scope"] = {k: scope[k] for k in (
+        "mode", "played", "airing", "watchlist",
+        "played_shows", "airing_shows", "watchlist_shows")}
+    stats["scope"]["episodes"] = len(scope["episodes"])
+    if not scope["episodes"]:
+        return stats
+
+    from apps.m3u.models import M3UAccount
+    from apps.vod.models import M3UEpisodeRelation
+
+    now_iso = timezone.now().isoformat()
+    skip = set(skip_accounts or ())
+    accounts = {}
+    fill, dv, dv_ids = [], [], set()
+    for rid, eid, aid, kind, mark in _scan_episode_copies(
+            scope["episodes"], now_iso, cfg["probe_4k_dv"]):
+        if aid in skip:
+            continue
+        if aid not in accounts:
+            accounts[aid] = M3UAccount.objects.filter(id=aid).first()
+        if accounts[aid] is None:
+            continue
+        ref = _CopyRef(rid, accounts[aid], is_held(mark))
+        if kind == "dv":
+            dv.append((eid, ref))
+            dv_ids.add(rid)
+        else:
+            fill.append((eid, ref))
+    # Same order as movies: gaps, then DV checks, then whatever a tripped
+    # breaker held, so a few streams that hang cannot block the rest.
+    per_episode = held_last(_group_by_episode(fill) + _group_by_episode(dv),
+                            lambda r: r.held)
+
+    busy_ids = busy_account_ids(
+        per_episode, lambda acc: _probe_profile(acc, has_capacity))
+    if busy_ids:
+        stats["busy"] = account_names(per_episode, busy_ids)
+        logger.info("[VOD-MERGE] busy with playback, not probing episodes "
+                    "this run: %s", ", ".join(stats["busy"]))
+    per_episode = without_accounts(per_episode, busy_ids)
+    down_ids = down_account_ids(per_episode)
+    if down_ids:
+        stats["down"] = account_names(per_episode, down_ids)
+    per_episode = without_accounts(per_episode, down_ids)
+
+    refs = take_whole_movies(per_episode, limit, allow_oversized=False)
+    loaded = M3UEpisodeRelation.objects.select_related("m3u_account").in_bulk(
+        [r.id for r in refs])
+    chosen = [loaded[r.id] for r in refs if r.id in loaded]
+
+    _measure_chosen(chosen, dv_ids, stats, store_episode_probe, now_iso,
+                    has_capacity, heartbeat=heartbeat, delay=delay)
+    logger.info("[VOD-MERGE] episode probe: %s", stats)
     return stats
+
+
+def episode_enrich_status(cfg=None):
+    """Read-only. What episode enrichment would work on now, per provider."""
+    from django.utils import timezone
+
+    cfg = cfg or _load_config(force=True)
+    scope, per_account = episode_backlog(cfg)
+    out = {k: scope[k] for k in ("mode", "played", "airing", "watchlist",
+                                 "played_shows", "airing_shows",
+                                 "watchlist_shows")}
+    out["episodes"] = len(scope["episodes"])
+    out["probe_movies"] = cfg["probe_movies"]
+    out["per_account"] = per_account
+    out["last_run"] = read_run_status()
+    out["nights"] = estimate_episode_nights(per_account, cfg)
+    return out
+
+
+def episode_backlog(cfg):
+    """Read-only. (scope, {account: {measure, dv, held}}) for the episodes in
+    scope right now."""
+    from django.utils import timezone
+
+    scope = episode_scope(cfg)
+    per_account = {}
+    if not scope["episodes"]:
+        return scope, per_account
+    from apps.m3u.models import M3UAccount
+    names = dict(M3UAccount.objects.values_list("id", "name"))
+    now_iso = timezone.now().isoformat()
+    for _rid, _eid, aid, kind, mark in _scan_episode_copies(
+            scope["episodes"], now_iso, cfg["probe_4k_dv"]):
+        slot = per_account.setdefault(
+            names.get(aid, str(aid)), {"measure": 0, "dv": 0, "held": 0})
+        slot["dv" if kind == "dv" else "measure"] += 1
+        if is_held(mark):
+            slot["held"] += 1
+    return scope, per_account
+
+
+def _episode_load(cfg):
+    """{account: episode copies waiting} for the movie estimate, {} when
+    episodes are off. Never lets the movie status fail over it."""
+    if not episodes_wanted(cfg):
+        return {}
+    try:
+        _scope, per = episode_backlog(cfg)
+    except Exception:
+        logger.debug("[VOD-MERGE] episode backlog for the estimate failed",
+                     exc_info=True)
+        return {}
+    return {n: v["measure"] + v["dv"] for n, v in per.items()}
+
+
+def episode_carry_installed():
+    """Is our episode carry-forward live in THIS process's call chain?"""
+    try:
+        from apps.vod import tasks as vod_tasks
+    except Exception:
+        return False
+    w = patched_batch_process_episodes
+    return (bool(getattr(w, "_vodmerge_active", False))
+            and _reaches(getattr(vod_tasks, "batch_process_episodes", None), w))
+
+
+# The one core function episode enrichment hooks. It is the single place every
+# episode refresh goes through -- the UI, the XC endpoint and episode_sweep's
+# batch task all call `refresh_series_episodes`, which calls this as a module
+# global -- so one wrapper covers them all.
+#
+# Installed with the SHARED WRAPPING PROTOCOL agreed across these plugins, not
+# `_wrap`: correct in any load order, alongside any other plugin that may wrap
+# the same function, and through single-plugin reloads. The next function is
+# read from `__wrapped__` at call time; uninstall unlinks rather than
+# restores; a re-entry guard falls back to the stashed stock function if a
+# chain ever loops.
+
+WRAP_TAG = PLUGIN_KEY
+_WRAP_MAX_LINKS = 16
+_carry_local = threading.local()
+_carry_cycle_logged = False
+
+
+def _is_protocol_link(fn):
+    return (getattr(fn, "_plugin_wrap_tag", None) is not None
+            and getattr(fn, "_plugin_wrap_self", None) is fn)
+
+
+def _protocol_chain(fn):
+    """Links from `fn` down, following `__wrapped__` only through protocol
+    links (a plain wrapper calls its own closure, whatever it points at)."""
+    seen, out = set(), []
+    while fn is not None and id(fn) not in seen and len(out) < _WRAP_MAX_LINKS:
+        seen.add(id(fn))
+        out.append(fn)
+        if not _is_protocol_link(fn):
+            break
+        fn = getattr(fn, "__wrapped__", None)
+    return out
+
+
+def _reaches(fn, target, limit=_WRAP_MAX_LINKS):
+    """Is `target` anywhere below `fn`? Follows `__wrapped__` AND the
+    functions a plain wrapper holds in its closure -- which is where an
+    older-style wrapper keeps the function it replaced. Bounded and
+    cycle-safe."""
+    import types
+    seen, todo = set(), [fn]
+    while todo and len(seen) < limit * 4:
+        cur = todo.pop()
+        if cur is target:
+            return True
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        nxt = getattr(cur, "__wrapped__", None)
+        if nxt is not None:
+            todo.append(nxt)
+        for cell in (getattr(cur, "__closure__", None) or ()):
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, types.FunctionType):
+                todo.append(val)
+    return False
+
+
+def protocol_install(owner, name, wrapper, owner_module):
+    """Put `wrapper` on top of `owner.name`, idempotently over the whole
+    chain. Returns True when our wrapper is in the chain afterward."""
+    current = getattr(owner, name)
+    for link in _protocol_chain(current):
+        if _is_protocol_link(link) and link._plugin_wrap_tag == WRAP_TAG:
+            link._vodmerge_active = True
+            return True
+    # Still in the chain, but under a wrapper that does not follow the
+    # protocol (it hides us from the walk above). Wrapping again would put us
+    # on both sides of it -- a loop. Reactivate where we are instead.
+    if (getattr(wrapper, "__wrapped__", None) is not None
+            and getattr(wrapper, "_plugin_wrap_owner", None) is owner
+            and _reaches(current, wrapper)):
+        wrapper._vodmerge_active = True
+        return True
+    stash = "_plugin_stock_%s" % name
+    if (not hasattr(owner, stash) and not hasattr(current, "__wrapped__")
+            and not hasattr(current, "_plugin_wrap_tag")
+            and getattr(current, "__module__", None) == owner_module):
+        setattr(owner, stash, current)
+    wrapper._plugin_wrap_tag = WRAP_TAG
+    wrapper._plugin_wrap_self = wrapper
+    wrapper._plugin_wrap_owner = owner
+    wrapper._plugin_wrap_name = name
+    wrapper.__wrapped__ = current
+    wrapper._vodmerge_active = True
+    setattr(owner, name, wrapper)
+    return True
+
+
+def protocol_uninstall(owner, name, wrapper):
+    """Take `wrapper` out of the chain without disturbing anyone else's link.
+    -> "top" | "unlinked" | "deactivated"."""
+    top = getattr(owner, name, None)
+    if top is wrapper:
+        setattr(owner, name, wrapper.__wrapped__)
+        wrapper._vodmerge_active = False
+        return "top"
+    for parent in _protocol_chain(top):
+        if (_is_protocol_link(parent)
+                and getattr(parent, "__wrapped__", None) is wrapper):
+            parent.__wrapped__ = wrapper.__wrapped__
+            wrapper._vodmerge_active = False
+            return "unlinked"
+    wrapper._vodmerge_active = False
+    return "deactivated"
+
+
+def _carry_args(args, kwargs):
+    account = kwargs.get("account", args[0] if len(args) > 0 else None)
+    series = kwargs.get("series", args[1] if len(args) > 1 else None)
+    return account, series
+
+
+def _carry_before(account, series):
+    """Our data on this show's copies on this account, before core rewrites
+    them. One small query; nothing is read for a show we never touched."""
+    from django.db.models import Q
+    from apps.vod.models import M3UEpisodeRelation
+    rows = (M3UEpisodeRelation.objects
+            .filter(m3u_account=account, episode__series=series)
+            .filter(Q(custom_properties__has_key=PROBE_KEY)
+                    | Q(custom_properties__has_key=OWN_PROPS_KEY))
+            .values_list("stream_id", "custom_properties"))
+    return carry_snapshot(rows)
+
+
+def _carry_after(account, saved):
+    """Put it back on the same copies, where they still exist."""
+    from apps.vod.models import M3UEpisodeRelation
+    changed = []
+    for rel in M3UEpisodeRelation.objects.filter(
+            m3u_account=account, stream_id__in=list(saved)):
+        props, did = reapply_carried(rel.custom_properties, saved[str(rel.stream_id)])
+        if did:
+            rel.custom_properties = props
+            changed.append(rel)
+    if changed:
+        M3UEpisodeRelation.objects.bulk_update(changed, ["custom_properties"])
+    return len(changed)
+
+
+def patched_batch_process_episodes(*args, **kwargs):
+    """Carry our episode measurements across core's episode refresh.
+
+    Signature-agnostic and fail-open: core always runs with exactly what it
+    was given, and any fault here costs at most a re-measurement, never a
+    refresh.
+    """
+    global _carry_cycle_logged
+    me = patched_batch_process_episodes
+    depth = getattr(_carry_local, "depth", 0)
+    if depth:
+        # Only a chain that loops back here can re-enter: core never calls
+        # this function recursively.
+        if not _carry_cycle_logged:
+            _carry_cycle_logged = True
+            logger.error("[VOD-MERGE] wrapper chain on batch_process_episodes "
+                         "loops back on itself -- calling the stock function")
+        owner = getattr(me, "_plugin_wrap_owner", None)
+        stock = getattr(owner, "_plugin_stock_batch_process_episodes", None)
+        if stock is None:
+            raise RuntimeError("batch_process_episodes wrapper chain loops, and "
+                               "no stock function was saved")
+        return stock(*args, **kwargs)
+    _carry_local.depth = depth + 1
+    try:
+        nxt = me.__wrapped__
+        if not (getattr(me, "_vodmerge_active", False) and _ACTIVE):
+            return nxt(*args, **kwargs)
+        _note_unexpected_args("batch_process_episodes", args[5:],
+                              {k: v for k, v in kwargs.items() if k not in (
+                                  "account", "series", "episodes_data",
+                                  "scan_start_time", "series_relation")})
+        account, series = _carry_args(args, kwargs)
+        saved = None
+        try:
+            if account is not None and series is not None and is_enabled():
+                saved = _carry_before(account, series)
+        except Exception:
+            logger.exception("[VOD-MERGE] could not read episode measurements "
+                             "before a refresh; they will be re-measured")
+        result = nxt(*args, **kwargs)
+        if saved:
+            try:
+                n = _carry_after(account, saved)
+                if n:
+                    logger.debug("[VOD-MERGE] carried measurements for %d episode "
+                                 "copies across a refresh", n)
+            except Exception:
+                logger.exception("[VOD-MERGE] could not restore episode "
+                                 "measurements after a refresh; they will be "
+                                 "re-measured")
+        return result
+    finally:
+        _carry_local.depth = depth
+
+
+patched_batch_process_episodes._plugin_wrap_tag = WRAP_TAG
+patched_batch_process_episodes._plugin_wrap_self = patched_batch_process_episodes
 
 
 # --------------------------------------------------------------------------- #
@@ -3747,7 +4588,7 @@ def ensure_schedule() -> bool:
                            cfg["scheduled_sweep"], cfg["sweep_hour"], queue,
                            "nightly movie detail sweep")
     enrich = _sync_periodic(ENRICH_PERIODIC_NAME, ENRICH_NIGHTLY_TASK_PATH,
-                            cfg["enrich_nightly"] and cfg["enrich_movies"],
+                            cfg["enrich_nightly"] and enrichment_wanted(cfg),
                             cfg["enrich_hour"], queue, "nightly enrichment")
     return sweep or enrich
 
@@ -3928,6 +4769,30 @@ def enrich_run_impl(probe_enabled, lookup, measure, heartbeat=None,
     return out
 
 
+def batch_with_episodes(episodes_on, movies_on, episodes, movies, skip_accounts=None):
+    """-> one batch's result: {"episodes": stats?, "lookup": ..., "measure": ...}.
+
+    Episodes go first: they are what someone is about to watch, and there are
+    few of them a night. A provider whose breaker trips on episodes is skipped
+    for the movies in the same batch too -- it is the same provider. A run
+    stopped during episodes (time or lock) does not go on to movies.
+    """
+    skip = set(skip_accounts or ())
+    out = {}
+    if episodes_on:
+        ep = episodes(set(skip))
+        out["episodes"] = ep
+        if ep.get("stopped"):
+            out["lookup"] = {}
+            return out
+        skip.update(ep.get("broken_ids") or ())
+    if movies_on:
+        out.update(movies(skip))
+    else:
+        out["lookup"] = {}
+    return out
+
+
 class RunGuard:
     """Called before every lookup and every probe; True means carry on.
 
@@ -3971,8 +4836,10 @@ def _attempted(result):
     so counting them as progress would let a run re-pick them for ever."""
     look = result.get("lookup") or {}
     meas = result.get("measure") or {}
+    ep = result.get("episodes") or {}
     return (sum(look.get(k, 0) for k in ("fetched", "empty", "errors"))
-            + meas.get("probed", 0) + meas.get("errors", 0))
+            + meas.get("probed", 0) + meas.get("errors", 0)
+            + ep.get("probed", 0) + ep.get("errors", 0))
 
 
 def run_batches(batch, time_left, max_batches=MAX_NIGHTLY_BATCHES):
@@ -3991,6 +4858,7 @@ def run_batches(batch, time_left, max_batches=MAX_NIGHTLY_BATCHES):
     down, look_broken, silent = set(), set(), set()
     why, broken_why = {}, {}
     measured = False
+    ep_tot = None
     ended = "safety limit on batches reached"
     for _ in range(max_batches):
         if not time_left():
@@ -4017,11 +4885,33 @@ def run_batches(batch, time_left, max_batches=MAX_NIGHTLY_BATCHES):
             down.update(meas.get("down") or ())
             broken.update(meas.get("broken") or ())
             skip.update(meas.get("broken_ids") or ())
+        ep = res.get("episodes")
+        if ep is not None:
+            if ep_tot is None:
+                ep_tot = {k: 0 for k in _MEASURE_SUMS}
+                ep_tot.update({"why": {}, "busy": set(), "broken": set(),
+                               "broken_why": {}, "down": set()})
+            for k in _MEASURE_SUMS:
+                ep_tot[k] += ep.get(k, 0)
+            for k, v in (ep.get("why") or {}).items():
+                ep_tot["why"][k] = ep_tot["why"].get(k, 0) + v
+            ep_tot["busy"].update(ep.get("busy") or ())
+            ep_tot["broken"].update(ep.get("broken") or ())
+            ep_tot["broken_why"].update(ep.get("broken_why") or {})
+            ep_tot["down"].update(ep.get("down") or ())
+            skip.update(ep.get("broken_ids") or ())
+            for k in ("aborted", "scope"):
+                if ep.get(k):
+                    ep_tot[k] = ep[k]
         if look.get("aborted"):
             totals["lookup"]["aborted"] = look["aborted"]
-            ended = "nothing done -- %s" % look["aborted"]
-            break
-        stopped = look.get("stopped") or (meas or {}).get("stopped")
+            # With episodes still making progress, a refused wanted set only
+            # stops the movie part; the episodes carry on.
+            if not (ep and (ep.get("probed", 0) + ep.get("errors", 0))):
+                ended = "nothing done -- %s" % look["aborted"]
+                break
+        stopped = (look.get("stopped") or (meas or {}).get("stopped")
+                   or (ep or {}).get("stopped"))
         if stopped:
             ended = stopped
             break
@@ -4029,7 +4919,8 @@ def run_batches(batch, time_left, max_batches=MAX_NIGHTLY_BATCHES):
             # Judged on THIS batch: a provider busy at 01:00 and free by 02:00
             # must not make a finished backlog read as blocked.
             blocked = ((meas or {}).get("busy") or (meas or {}).get("down")
-                       or look.get("down") or skip)
+                       or look.get("down") or (ep or {}).get("busy")
+                       or (ep or {}).get("down") or skip)
             ended = ("the rest is on providers that are busy or not answering"
                      if blocked else "nothing left to try")
             break
@@ -4043,6 +4934,10 @@ def run_batches(batch, time_left, max_batches=MAX_NIGHTLY_BATCHES):
         totals["measure"]["why"] = why
         totals["measure"]["broken_why"] = broken_why
         totals["measure"]["broken"] = sorted(broken)
+    if ep_tot is not None:
+        for k in ("busy", "broken", "down"):
+            ep_tot[k] = sorted(ep_tot[k])
+        totals["episodes"] = ep_tot
     totals["ended"] = ended
     return totals
 
@@ -4071,9 +4966,13 @@ def projected_measures(slot):
     return slot.get("measure", 0) + slot.get("dv", 0) + future
 
 
-def estimate_nights(per_account, cfg):
+def estimate_nights(per_account, cfg, ahead=None):
     """Pure. Nights the backlog needs at the current settings, or None when
     nightly enrichment is off. Rounded up; 0 when nothing is left.
+
+    `ahead` is {account: episode copies waiting to be measured}. Episodes go
+    first in every batch, on the same provider lanes, so the movies finish
+    only after them.
 
     Lookups run one after another, so their time adds up. Measuring runs one
     lane per provider side by side, so its time is the BUSIEST provider's, not
@@ -4088,10 +4987,26 @@ def estimate_nights(per_account, cfg):
     lookups = sum(v.get("need", 0) for v in per_account.values()) * per_lookup
     probes = 0.0
     if cfg.get("probe_movies"):
-        probes = max([projected_measures(v) for v in per_account.values()] or [0])
+        ahead = ahead or {}
+        probes = max([(projected_measures(per_account[n]) if n in per_account
+                       else 0) + ahead.get(n, 0)
+                      for n in set(per_account) | set(ahead)] or [0])
     secs = lookups + probes * per_probe
     window = max(1, cfg.get("enrich_minutes") or DEFAULT_ENRICH_MINUTES) * 60
     return int(-(-secs // window))
+
+
+def estimate_episode_nights(per_account, cfg):
+    """Pure. Nights the episode backlog alone needs, or None when nightly
+    enrichment or ffprobe is off. Episodes go first, so this stands on its
+    own. Lanes run side by side: the busiest provider sets the pace."""
+    if not (cfg.get("enrich_nightly") and cfg.get("probe_movies")):
+        return None
+    per_probe = PROBE_EST_S + cfg.get("probe_delay_ms", 0) / 1000.0
+    load = max([v.get("measure", 0) + v.get("dv", 0)
+                for v in per_account.values()] or [0])
+    window = max(1, cfg.get("enrich_minutes") or DEFAULT_ENRICH_MINUTES) * 60
+    return int(-(-(load * per_probe) // window))
 
 
 def _run_enrichment(nightly=False):
@@ -4112,9 +5027,15 @@ def _run_enrichment(nightly=False):
                               "nightly": nightly})
 
             def one_batch(skip_accounts=None):
-                return enrich_run_impl(cfg["probe_movies"], enrich_movies_impl,
-                                       probe_movies_impl, heartbeat=guard,
-                                       skip_accounts=skip_accounts)
+                return batch_with_episodes(
+                    episodes_wanted(cfg), cfg["enrich_movies"],
+                    lambda skip: probe_episodes_impl(heartbeat=guard,
+                                                     skip_accounts=skip),
+                    lambda skip: enrich_run_impl(
+                        cfg["probe_movies"], enrich_movies_impl,
+                        probe_movies_impl, heartbeat=guard,
+                        skip_accounts=skip),
+                    skip_accounts)
 
             if not nightly:
                 return one_batch()
@@ -4157,11 +5078,23 @@ def run_nightly_enrichment():
     not take effect until then.
     """
     cfg = _load_config(force=True)
-    if not (cfg["enrich_nightly"] and cfg["enrich_movies"]):
+    if not (cfg["enrich_nightly"] and enrichment_wanted(cfg)):
         logger.info("[VOD-MERGE] nightly enrichment fired but is switched off "
                     "-- doing nothing")
         return {"skipped": "nightly enrichment is off"}
     return _run_enrichment(nightly=True)
+
+
+def episodes_wanted(cfg):
+    """Pure. Is episode enrichment on? It is measuring only, so it also needs
+    the stream-probing switch."""
+    return (cfg.get("episode_mode", EPISODE_MODE_OFF) != EPISODE_MODE_OFF
+            and bool(cfg.get("probe_movies")))
+
+
+def enrichment_wanted(cfg):
+    """Pure. Is there any enrichment to run: movies, episodes, or both?"""
+    return bool(cfg.get("enrich_movies")) or episodes_wanted(cfg)
 
 
 def enqueue_enrichment(cfg=None):
@@ -4171,7 +5104,7 @@ def enqueue_enrichment(cfg=None):
     under its own lock, which is what actually prevents overlap.
     """
     cfg = cfg or _load_config(force=True)
-    if not cfg["enrich_movies"]:
+    if not enrichment_wanted(cfg):
         return False, "enrichment is off"
     try:
         if _redis_client().exists(RUN_LOCK_KEY):
@@ -4925,13 +5858,28 @@ def install(manage_schedule=None) -> bool:
                 "empty-listing protection NOT installed (upstream may have "
                 "changed it)")
 
+        # Fourth, for episode enrichment: absent means episode measurements
+        # do not survive a refresh (they are re-measured), not that anything
+        # else is broken. Uses the shared wrapping protocol (see above).
+        carry = False
+        if hasattr(vod_tasks, "batch_process_episodes"):
+            carry = protocol_install(vod_tasks, "batch_process_episodes",
+                                     patched_batch_process_episodes,
+                                     "apps.vod.tasks")
+        else:
+            logger.warning(
+                "[VOD-MERGE] tasks.batch_process_episodes missing -- episode "
+                "measurements will not survive a refresh (upstream may have "
+                "changed it)")
+
         _ACTIVE = True
         logger.info(
-            "[VOD-MERGE] installed series + movie batch wrappers%s%s%s in pid=%s",
+            "[VOD-MERGE] installed series + movie batch wrappers%s%s%s%s in pid=%s",
             " + destructive-merge protection" if protect else "",
             " + detail preservation (%d binding site%s)" % (
                 preserve, "" if preserve == 1 else "s") if preserve else "",
             " + empty-listing protection" if prune else "",
+            " + episode carry-forward" if carry else "",
             os.getpid(),
         )
     except Exception as exc:
@@ -4970,6 +5918,12 @@ def uninstall() -> bool:
                 getattr(vod_tasks, attr, None), _PATCH_TAG, False
             ):
                 setattr(vod_tasks, attr, original)
+
+        # Protocol hook: unlinked, never "restored", so another plugin's
+        # wrapper on the same function survives.
+        if hasattr(vod_tasks, "batch_process_episodes"):
+            protocol_uninstall(vod_tasks, "batch_process_episodes",
+                               patched_batch_process_episodes)
 
         # This one can be bound in more than one namespace, so it is restored
         # per site rather than on `vod_tasks` alone -- otherwise the UI

@@ -2215,7 +2215,7 @@ class ProbeCallSiteTests(unittest.TestCase):
                       "run can start alongside this one")
 
     def test_the_probe_loop_checks_the_heartbeat(self):
-        loops = [n for n in ast.walk(self._fn("probe_movies_impl"))
+        loops = [n for n in ast.walk(self._fn("_measure_chosen"))
                  if isinstance(n, ast.For) and getattr(n.iter, "id", None) == "rels"]
         self.assertEqual(len(loops), 1)
         self.assertIn("heartbeat", self._called_names(loops[0]),
@@ -2479,10 +2479,12 @@ class BusyProviderTests(unittest.TestCase):
         self.assertIsNone(patch._probe_profile(object(), lambda p: True))
 
     def _probe_loop(self):
+        # The batch is chosen in probe_movies_impl; the per-copy loop runs in
+        # the helper movies and episodes share (1.6.0).
         tree = ast.parse(open(patch.__file__, encoding="utf-8").read())
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "probe_movies_impl")
-        return fn, next(n for n in ast.walk(fn)
+        fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        fn = fns["probe_movies_impl"]
+        return fn, next(n for n in ast.walk(fns["_measure_chosen"])
                         if isinstance(n, ast.For) and getattr(n.iter, "id", None) == "rels")
 
     def test_busy_is_checked_before_every_probe(self):
@@ -2752,6 +2754,30 @@ class NightlyScheduleTests(unittest.TestCase):
     def _n(self, per_account, **kw):
         return patch.estimate_nights(per_account, self._cfg(**kw))
 
+    def test_episodes_ahead_delay_the_movies_on_the_same_lane(self):
+        # 600 movie measurements at 6s = 1 hour; 600 episode copies ahead on
+        # the SAME provider make it 2 nights, on ANOTHER provider still 1
+        # (lanes run side by side).
+        m = {"A": {"measure": 600, "answered": 0, "full": 0}}
+        cfg = self._cfg()
+        self.assertEqual(patch.estimate_nights(m, cfg), 1)
+        self.assertEqual(patch.estimate_nights(m, cfg, ahead={"A": 600}), 2)
+        self.assertEqual(patch.estimate_nights(m, cfg, ahead={"B": 600}), 1)
+        self.assertEqual(patch.estimate_nights(m, cfg, ahead={"B": 1200}), 2)
+        # Without ffprobe nothing is measured, episodes included.
+        self.assertEqual(patch.estimate_nights(
+            m, self._cfg(probe_movies=False), ahead={"A": 6000}), 0)
+
+    def test_episode_nights(self):
+        e = patch.estimate_episode_nights
+        cfg = self._cfg()
+        self.assertEqual(e({}, cfg), 0)
+        self.assertEqual(e({"A": {"measure": 599, "dv": 1}, "B": {"measure": 5}},
+                           cfg), 1)
+        self.assertEqual(e({"A": {"measure": 600, "dv": 1}}, cfg), 2)
+        self.assertIsNone(e({"A": {"measure": 9}}, self._cfg(enrich_nightly=False)))
+        self.assertIsNone(e({"A": {"measure": 9}}, self._cfg(probe_movies=False)))
+
     def test_lookups_add_up(self):
         # 3600 lookups at 1s, all of them filling their copy: one 60-minute night.
         full = {"answered": 100, "full": 100}
@@ -2841,7 +2867,8 @@ class NightlyScheduleTests(unittest.TestCase):
         ifs = [n for n in fn.body if isinstance(n, ast.If)]
         self.assertTrue(ifs, "expected a switch check before running")
         self.assertIn("enrich_nightly", ast.unparse(ifs[0].test))
-        self.assertIn("enrich_movies", ast.unparse(ifs[0].test))
+        # Movies or episodes (1.6.0): either one is enrichment to run.
+        self.assertIn("enrichment_wanted(cfg)", ast.unparse(ifs[0].test))
         run_line = next(c.lineno for c in ast.walk(fn) if isinstance(c, ast.Call)
                         and getattr(c.func, "id", None) == "_run_enrichment")
         self.assertLess(ifs[0].lineno, run_line)
@@ -2854,7 +2881,7 @@ class NightlyScheduleTests(unittest.TestCase):
     def test_the_enrichment_timer_needs_enrichment_itself_on(self):
         src = ast.unparse(self._fn("ensure_schedule"))
         self.assertRegex(src, r"ENRICH_NIGHTLY_TASK_PATH,\s*cfg\['enrich_nightly'\] "
-                              r"and cfg\['enrich_movies'\]")
+                              r"and enrichment_wanted\(cfg\)")
 
     def test_status_reports_a_nightly_run_and_how_it_ended(self):
         import plugin as plugin_mod
@@ -3002,7 +3029,8 @@ class DolbyVisionCheckTests(unittest.TestCase):
         self.assertRegex(src, r"cfg\['probe_movies'\] and cfg\['probe_4k_dv'\] and "
                               r"decide_dv_check\(props, now_iso\)\[0\]")
         self.assertIn("slot['dv'] += 1", src)
-        self.assertIn("estimate_nights(per_account, cfg)", src)
+        self.assertIn("estimate_nights(per_account, cfg, ahead=_episode_load(cfg))",
+                      src)
 
     def test_status_text(self):
         import plugin as plugin_mod
@@ -3045,7 +3073,7 @@ class DolbyVisionCheckTests(unittest.TestCase):
         self.assertFalse(f(None))
 
     def test_the_probe_loop_tallies_every_measurement(self):
-        fn = self._fn("probe_movies_impl")
+        fn = self._fn("_measure_chosen")
         loop = next(n for n in ast.walk(fn)
                     if isinstance(n, ast.For) and getattr(n.iter, "id", None) == "rels")
         self.assertIn("note_dv(stats, parsed, rel.id in dv_ids)", ast.unparse(loop))
@@ -3421,6 +3449,9 @@ class ParallelLaneTests(unittest.TestCase):
 
     def test_measuring_runs_in_login_lanes(self):
         self.assertIn("run_lanes(group_by_login(chosen), probe_lane)",
+                      ast.unparse(self._fn("_measure_chosen")))
+        # ...and both kinds of measuring go through it, each with its own store.
+        self.assertIn("_measure_chosen(chosen, dv_ids, stats, store_probe, ",
                       ast.unparse(self._fn("probe_movies_impl")))
 
     def test_every_shared_counter_is_touched_under_the_lock(self):
@@ -3695,7 +3726,7 @@ class ProbeFailureReasonTests(unittest.TestCase):
     def test_the_stored_error_carries_its_reason(self):
         tree = ast.parse(open(patch.__file__, encoding="utf-8").read())
         src = ast.unparse(next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
-                               and n.name == "probe_movies_impl"))
+                               and n.name == "_measure_chosen"))
         self.assertIn("'why': held_why.get(rel.id)", src)
 
     def test_status_names_the_reason(self):
@@ -3843,9 +3874,10 @@ class HeldAfterTripTests(unittest.TestCase):
         call = "held_last(fill + dv, lambda r: is_held(own_mark(r, 'probe')))"
         self.assertIn(call, src)
         self.assertLess(src.index(call), src.index("take_whole_movies("))
-        self.assertIn("held_after_trip(deferred_errors, stats['broken'])", src)
+        shared = self._src("_measure_chosen")
+        self.assertIn("held_after_trip(deferred_errors, stats['broken'])", shared)
         self.assertIn("_stamp_own(props, probe=held_mark(own_mark(rel, 'probe'), now_iso, "
-                      "held_why.get(rel.id), strike=True))", src)
+                      "held_why.get(rel.id), strike=True))", shared)
 
     def test_lookups_put_held_last_before_choosing_the_batch(self):
         src = self._src("enrich_movies_impl")
@@ -4062,6 +4094,56 @@ class ManifestParityTests(unittest.TestCase):
         # test_fields_match compares by id, which would not notice a reshuffle.
         self.assertEqual([f["id"] for f in self.man["fields"]],
                          [f["id"] for f in self.cls.fields])
+
+    def test_status_fits_the_popup(self):
+        import plugin as plugin_mod
+        d = {"active": True, "pid": 440, "dry_run": False,
+             "merge_series": True, "series_accounts": ["AccountA"],
+             "merge_movies": True, "movie_accounts": ["AccountA", "AccountB"],
+             "guards": [("merges", True, True), ("detail", True, True),
+                        ("prune", True, True), ("episode carry", True, True)],
+             "approvals": 2, "denylist": 0, "logged": 1234,
+             "details_hour": None, "enrich_hour": 3,
+             "enrich_kinds": ["movies", "episodes"], "queue": None}
+        msg = plugin_mod._format_status(d)
+        self.assertLessEqual(len(msg), 300, msg)
+        self.assertEqual(len(msg.splitlines()), 5)
+        self.assertIn("series: on, AccountA | movies: on, AccountA, AccountB", msg)
+        self.assertIn("nightly: details off, enrichment 03:00 (movies + episodes)",
+                      msg)
+        self.assertNotIn("DRY RUN", msg)
+        bad = dict(d, dry_run=True, active=False, merge_series=False,
+                   movie_accounts=[], queue="custom",
+                   guards=[("merges", True, False), ("prune", False, True)],
+                   details_hour=4, enrich_hour=None)
+        msg = plugin_mod._format_status(bad)
+        self.assertTrue(msg.startswith("DRY RUN -- NOT ACTIVE in pid 440"))
+        self.assertIn("series: off | movies: on, all accounts", msg)
+        self.assertIn("guards: merges NOT INSTALLED, prune OFF", msg)
+        self.assertIn("nightly: details 04:00, enrichment off, queue 'custom'", msg)
+
+    def test_action_order(self):
+        # Movies before series, and the two enrichment status buttons side by
+        # side above the button that starts a run.
+        ids = [a["id"] for a in self.cls.actions]
+        self.assertLess(ids.index("movie_status"), ids.index("preview"))
+        i = ids.index("enrich_status")
+        self.assertEqual(ids[i:i + 3], ["enrich_status", "episode_status", "enrich_now"])
+
+    def test_episode_settings_block(self):
+        ids = [f["id"] for f in self.cls.fields]
+        by_id = {f["id"]: f for f in self.cls.fields}
+        i = ids.index("enrich_episodes")
+        self.assertEqual(ids[i - 1], "wanted_set_path")
+        self.assertEqual(ids[i:i + 4], ["enrich_episodes", "episode_mode",
+                                        "episode_ahead", "episode_played_days"])
+        self.assertEqual(by_id["enrich_episodes"]["type"], "boolean")
+        self.assertIs(by_id["enrich_episodes"]["default"], False)
+        # The switch is the off position; the scope has none.
+        self.assertEqual([o["value"] for o in by_id["episode_mode"]["options"]],
+                         ["tailored", "watchlist"])
+        self.assertEqual(by_id["episode_mode"]["default"], "tailored")
+        self.assertNotIn("episode_include_soon", ids)
 
     def test_each_kind_has_its_own_switch_and_its_own_scope(self):
         # Series and movies must stay symmetrical: a toggle and an account
@@ -4492,6 +4574,745 @@ class AccountRefusalStrikeTests(unittest.TestCase):
     def test_fresh_refusal_unchanged(self):
         self.assertFalse(patch.blames_stream("http 403", None))
         self.assertTrue(patch.blames_stream("http 410", None))
+
+# --------------------------------------------------------------------------- #
+# Episode enrichment (1.6.0)
+# --------------------------------------------------------------------------- #
+
+EP_NOW = 1_800_000_000.0
+EP_DAY = 86400.0
+
+
+class ParsePlayedTests(unittest.TestCase):
+    """VOD Preferences' played-shows record: read-only, version 1, and a
+    missing or unknown one is "no signal", never an error."""
+
+    def _row(self, **series):
+        return {"version": 1, "series": series}
+
+    def test_recent_shows_count_from_the_furthest_episode(self):
+        row = self._row(**{"12": {"ts": EP_NOW - EP_DAY, "season": 1, "episode": 2,
+                                  "max_season": 2, "max_episode": 4}})
+        got, state = patch.parse_played(row, EP_NOW, 14)
+        self.assertEqual(state, patch.SIG_OK)
+        self.assertEqual(got, {12: (2, 4, EP_NOW - EP_DAY)})
+
+    def test_old_plays_are_outside_the_window(self):
+        row = self._row(**{"1": {"ts": EP_NOW - 20 * EP_DAY, "max_season": 1, "max_episode": 1}})
+        self.assertEqual(patch.parse_played(row, EP_NOW, 14)[0], {})
+
+    def test_latest_episode_is_the_fallback_when_furthest_is_absent(self):
+        row = self._row(**{"5": {"ts": EP_NOW, "season": 3, "episode": 7}})
+        self.assertEqual(patch.parse_played(row, EP_NOW, 14)[0], {5: (3, 7, EP_NOW)})
+
+    def test_no_signal_states(self):
+        self.assertEqual(patch.parse_played(None, EP_NOW, 14), (None, patch.SIG_MISSING))
+        self.assertEqual(patch.parse_played({"version": 2, "series": {}}, EP_NOW, 14),
+                         (None, patch.SIG_UNKNOWN))
+        self.assertEqual(patch.parse_played({"version": 1}, EP_NOW, 14),
+                         (None, patch.SIG_MISSING))
+
+    def test_bad_entries_are_skipped_not_fatal(self):
+        row = self._row(**{"x": {"ts": EP_NOW, "max_season": 1, "max_episode": 1},
+                           "2": "junk", "3": {"ts": "?"},
+                           "4": {"ts": EP_NOW, "max_season": "a", "max_episode": 1},
+                           "6": {"ts": EP_NOW, "max_season": 1, "max_episode": 2}})
+        self.assertEqual(patch.parse_played(row, EP_NOW, 14)[0], {6: (1, 2, EP_NOW)})
+
+
+class ParseAiringTests(unittest.TestCase):
+    """VOD Episode Sweep's public `airing` field (contract v1)."""
+
+    def _row(self, at=EP_NOW - 3600, v=1, **series):
+        return {"series": {}, "airing": {"v": v, "at": at, "series": series}}
+
+    def test_airing_only_by_default(self):
+        row = self._row(**{"1": "airing", "2": "soon", "3": "other"})
+        self.assertEqual(patch.parse_airing(row, EP_NOW, False), ({1}, patch.SIG_OK))
+        self.assertEqual(patch.parse_airing(row, EP_NOW, True)[0], {1, 2})
+
+    def test_missing_null_unknown_and_stale_are_no_signal(self):
+        self.assertEqual(patch.parse_airing(None, EP_NOW, False), (None, patch.SIG_MISSING))
+        self.assertEqual(patch.parse_airing({"series": {}}, EP_NOW, False)[1], patch.SIG_MISSING)
+        self.assertEqual(patch.parse_airing({"airing": None}, EP_NOW, False)[1], patch.SIG_MISSING)
+        self.assertEqual(patch.parse_airing(self._row(v=2), EP_NOW, False)[1], patch.SIG_UNKNOWN)
+        self.assertEqual(patch.parse_airing(self._row(at=EP_NOW - 3 * EP_DAY), EP_NOW, False),
+                         (None, patch.SIG_STALE))
+
+    def test_a_day_old_sweep_is_still_current(self):
+        self.assertEqual(patch.parse_airing(self._row(at=EP_NOW - 30 * 3600, **{"7": "airing"}),
+                                            EP_NOW, False)[0], {7})
+
+
+class ParseWatchlistTests(unittest.TestCase):
+    def test_watched_series_ids(self):
+        row = {"series": {"1": 123.0, "22": 456.0, "bad": 1}}
+        self.assertEqual(patch.parse_watchlist(row), ({1, 22}, patch.SIG_OK))
+        self.assertEqual(patch.parse_watchlist(None), (None, patch.SIG_MISSING))
+        self.assertEqual(patch.parse_watchlist({"series": None})[1], patch.SIG_MISSING)
+
+
+def _eps(*pairs):
+    """(season, episode) -> (season, episode, key) with key 'SxEy'."""
+    return [(s, e, "S%dE%d" % (s, e)) for s, e in pairs]
+
+
+class EpisodeOrderTests(unittest.TestCase):
+    SHOW = _eps(*[(1, n) for n in range(1, 13)] + [(2, n) for n in range(1, 11)]
+                + [(0, 1)])
+
+    def test_next_episodes_cross_into_the_next_season(self):
+        # The example in the design: furthest S1E10 of 12, five ahead.
+        self.assertEqual(patch.next_episodes(self.SHOW, 1, 10, 5),
+                         ["S1E11", "S1E12", "S2E1", "S2E2", "S2E3"])
+
+    def test_next_episodes_edges(self):
+        self.assertEqual(patch.next_episodes(self.SHOW, 2, 10, 5), [])
+        self.assertEqual(patch.next_episodes(self.SHOW, 1, 1, 0), [])
+        self.assertEqual(patch.next_episodes([], 1, 1, 5), [])
+        self.assertEqual(patch.next_episodes(None, 1, 1, 5), [])
+        # Specials and unnumbered rows never count.
+        self.assertEqual(patch.next_episodes(_eps((0, 5)) + [(None, 3, "x"), (1, None, "y")],
+                                             0, 0, 5), [])
+
+    def test_unordered_input_is_put_in_viewing_order(self):
+        shuffled = list(reversed(self.SHOW))
+        self.assertEqual(patch.next_episodes(shuffled, 1, 11, 2), ["S1E12", "S2E1"])
+
+    def test_latest_season_and_every_episode(self):
+        self.assertEqual(patch.latest_season(self.SHOW),
+                         ["S2E%d" % n for n in range(1, 11)])
+        self.assertEqual(patch.latest_season(_eps((0, 1))), [])
+        every = patch.every_episode(self.SHOW)
+        self.assertEqual(every[0], "S1E1")
+        self.assertEqual(len(every), 22)
+
+    def test_walk_in_step(self):
+        self.assertEqual(patch.walk_in_step([[1, 2, 3], [4], [], [5, 6]]),
+                         [1, 4, 5, 2, 6, 3])
+        self.assertEqual(patch.walk_in_step([]), [])
+
+    def test_plan_puts_played_first_and_never_repeats(self):
+        order = patch.plan_episode_order([["a", "b"], ["c"]], [["b", "d"], ["e"]],
+                                         [["f", "a"], ["g"]])
+        # Airing shows walk in step: b (dropped, already played), e, then d.
+        self.assertEqual(order, ["a", "b", "c", "e", "d", "f", "g"])
+
+
+DESCRIBED = {"width": 1920, "height": 1080, "codec_name": "h264"}
+UHD = {"width": 3840, "height": 2160, "codec_name": "hevc"}
+DOVI = [{"side_data_type": "DOVI configuration record",
+         "dv_profile": 5, "dv_bl_signal_compatibility_id": 0}]
+AUDIO = {"codec_name": "eac3", "channels": 6}
+
+
+class DecideEpisodeTests(unittest.TestCase):
+    NOW_ISO = "2030-01-10T00:00:00+00:00"
+
+    def _d(self, video, audio, mark=None, dv=True):
+        return patch.decide_episode_light(video, audio, mark, self.NOW_ISO, dv)
+
+    def test_undescribed_copies_are_measured(self):
+        self.assertEqual(self._d(None, None), "fill")
+        self.assertEqual(self._d({}, "{}"), "fill")
+        self.assertEqual(self._d(DESCRIBED, None), "fill")
+        # An empty audio block read back as JSON text is still no audio.
+        for empty in ("{}", "[]", "null", " "):
+            self.assertEqual(self._d(DESCRIBED, empty), "fill", empty)
+        self.assertEqual(self._d({"codec_name": "h264"}, json.dumps(AUDIO)), "fill")
+
+    def test_described_copies_are_left_alone(self):
+        self.assertIsNone(self._d(DESCRIBED, json.dumps(AUDIO)))
+
+    def test_described_4k_gets_a_dv_check_only_when_enabled(self):
+        self.assertEqual(self._d(UHD, json.dumps(AUDIO)), "dv")
+        self.assertIsNone(self._d(UHD, json.dumps(AUDIO), dv=False))
+        self.assertIsNone(self._d(dict(UHD, side_data_list=DOVI), json.dumps(AUDIO)))
+
+    def test_the_probe_mark_decides_repeats(self):
+        self.assertIsNone(self._d(None, None, {"at": "2030-01-09T00:00:00+00:00", "got": "full"}))
+        self.assertIsNone(self._d(None, None, {"at": "2030-01-09T00:00:00+00:00", "got": "none"}))
+        self.assertIsNone(self._d(None, None, {"at": "2030-01-09T00:00:00+00:00", "got": "error"}))
+        self.assertEqual(self._d(None, None, {"at": "2030-01-01T00:00:00+00:00", "got": "error"}),
+                         "fill")
+        self.assertEqual(self._d(None, None, {"at": "2030-01-09T00:00:00+00:00", "got": "held",
+                                              "holds": 1}), "fill")
+
+    def test_full_payload_form_agrees(self):
+        props = {"info": {"info": {"video": UHD, "audio": AUDIO}}}
+        self.assertEqual(patch.decide_episode_probe(props, self.NOW_ISO), "dv")
+        props["vod_merge"] = {"probe": {"at": "2030-01-09T00:00:00+00:00", "got": "full"}}
+        self.assertIsNone(patch.decide_episode_probe(props, self.NOW_ISO))
+        self.assertEqual(patch.decide_episode_probe({}, self.NOW_ISO), "fill")
+
+
+class StoreEpisodeProbeTests(unittest.TestCase):
+    """The measurement lands in the standard field core serves for an episode,
+    `info.info`, and never changes what the provider sent."""
+
+    PARSED = {"video": dict(UHD, side_data_list=DOVI), "audio": AUDIO}
+
+    def test_fills_the_standard_fields(self):
+        props = {"info": {"id": "1", "info": {"plot": "p"}}, "season_number": 1}
+        out = patch.store_episode_probe(props, self.PARSED)
+        self.assertEqual(out["info"]["info"]["video"]["width"], 3840)
+        self.assertEqual(out["info"]["info"]["audio"], AUDIO)
+        self.assertEqual(out["info"]["info"]["plot"], "p")
+        self.assertEqual(out["info"]["id"], "1")
+        self.assertEqual(out[patch.PROBE_KEY], self.PARSED)
+
+    def test_provider_values_win_but_gain_the_dv_record(self):
+        mine = {"width": 3840, "height": 2160, "codec_name": "provider"}
+        props = {"info": {"info": {"video": mine, "audio": {"codec_name": "aac"}}}}
+        out = patch.store_episode_probe(props, self.PARSED)
+        self.assertEqual(out["info"]["info"]["video"]["codec_name"], "provider")
+        self.assertEqual(out["info"]["info"]["audio"], {"codec_name": "aac"})
+        self.assertEqual(out["info"]["info"]["video"]["side_data_list"], DOVI)
+
+    def test_a_provider_dv_record_is_never_replaced(self):
+        theirs = [{"side_data_type": "theirs"}]
+        props = {"info": {"info": {"video": dict(UHD, side_data_list=theirs)}}}
+        out = patch.store_episode_probe(props, self.PARSED)
+        self.assertEqual(out["info"]["info"]["video"]["side_data_list"], theirs)
+
+    def test_empty_placeholders_are_filled(self):
+        for inner in ({}, [], None):
+            props = {"info": {"info": inner}}
+            out = patch.store_episode_probe(props, self.PARSED)
+            self.assertEqual(out["info"]["info"]["audio"], AUDIO, inner)
+        out = patch.store_episode_probe({}, self.PARSED)
+        self.assertEqual(out["info"]["info"]["audio"], AUDIO)
+
+    def test_an_unknown_shape_is_left_alone(self):
+        props = {"info": {"info": ["something", "else"]}}
+        out = patch.store_episode_probe(props, self.PARSED)
+        self.assertEqual(out["info"]["info"], ["something", "else"])
+        self.assertEqual(out[patch.PROBE_KEY], self.PARSED)
+        props = {"info": "text"}
+        self.assertEqual(patch.store_episode_probe(props, self.PARSED)["info"], "text")
+
+
+class CarryForwardTests(unittest.TestCase):
+    """Core replaces an episode copy's stored details on every refresh; our
+    data is carried across it."""
+
+    PARSED = {"video": dict(UHD, side_data_list=DOVI), "audio": AUDIO}
+    MARK = {"probe": {"at": "2030-01-09T00:00:00+00:00", "got": "full"}}
+
+    def _measured(self):
+        props = {"info": {"info": {"plot": "old"}}, "season_number": 1}
+        props = patch.store_episode_probe(props, self.PARSED)
+        props["vod_merge"] = dict(self.MARK)
+        return props
+
+    def test_snapshot_keeps_only_copies_with_our_data(self):
+        snap = patch.carry_snapshot([("1", self._measured()), (2, {"info": {}}),
+                                     ("3", None), ("4", "junk")])
+        self.assertEqual(sorted(snap), ["1"])
+        self.assertEqual(sorted(snap["1"]), sorted([patch.PROBE_KEY, "vod_merge"]))
+
+    def test_a_refresh_is_undone_for_our_fields_only(self):
+        saved = patch.carry_snapshot([("1", self._measured())])["1"]
+        rewritten = {"info": {"info": {"plot": "new"}}, "season_number": 1}
+        props, changed = patch.reapply_carried(rewritten, saved)
+        self.assertTrue(changed)
+        self.assertEqual(props["info"]["info"]["plot"], "new")
+        self.assertEqual(props["info"]["info"]["video"]["side_data_list"], DOVI)
+        self.assertEqual(props["info"]["info"]["audio"], AUDIO)
+        self.assertEqual(props["vod_merge"], self.MARK)
+
+    def test_a_provider_that_starts_describing_wins(self):
+        saved = patch.carry_snapshot([("1", self._measured())])["1"]
+        theirs = {"width": 1920, "height": 1080, "codec_name": "provider"}
+        rewritten = {"info": {"info": {"video": theirs, "audio": {"codec_name": "aac"}}}}
+        props, _ = patch.reapply_carried(rewritten, saved)
+        self.assertEqual(props["info"]["info"]["video"]["codec_name"], "provider")
+        self.assertEqual(props["info"]["info"]["audio"], {"codec_name": "aac"})
+        # Our own copy of the measurement is still kept.
+        self.assertEqual(props[patch.PROBE_KEY], self.PARSED)
+
+    def test_nothing_to_do_reports_no_change(self):
+        props = self._measured()
+        saved = patch.carry_snapshot([("1", props)])["1"]
+        again, changed = patch.reapply_carried(json.loads(json.dumps(props)), saved)
+        self.assertFalse(changed)
+        self.assertEqual(again, props)
+
+    def test_a_newer_mark_written_since_is_kept(self):
+        saved = patch.carry_snapshot([("1", self._measured())])["1"]
+        newer = {"probe": {"at": "2030-02-01T00:00:00+00:00", "got": "error"}}
+        props, _ = patch.reapply_carried({"vod_merge": newer}, saved)
+        self.assertEqual(props["vod_merge"], newer)
+
+    def test_rewritten_payload_none_is_handled(self):
+        saved = patch.carry_snapshot([("1", self._measured())])["1"]
+        props, changed = patch.reapply_carried(None, saved)
+        self.assertTrue(changed)
+        self.assertEqual(props["info"]["info"]["audio"], AUDIO)
+
+
+class EpisodeRunOrderTests(unittest.TestCase):
+    def test_switches(self):
+        self.assertFalse(patch.episodes_wanted({"episode_mode": "off", "probe_movies": True}))
+        self.assertFalse(patch.episodes_wanted({"episode_mode": "tailored",
+                                                "probe_movies": False}))
+        self.assertTrue(patch.episodes_wanted({"episode_mode": "tailored",
+                                               "probe_movies": True}))
+        self.assertTrue(patch.enrichment_wanted({"enrich_movies": True}))
+        self.assertTrue(patch.enrichment_wanted({"episode_mode": "watchlist",
+                                                 "probe_movies": True}))
+        self.assertFalse(patch.enrichment_wanted({"enrich_movies": False}))
+
+    def test_episodes_go_first_and_their_breaker_carries_to_movies(self):
+        seen = []
+
+        def episodes(skip):
+            seen.append(("episodes", set(skip)))
+            return {"probed": 1, "broken_ids": [7]}
+
+        def movies(skip):
+            seen.append(("movies", set(skip)))
+            return {"lookup": {"fetched": 1}, "measure": {}}
+
+        out = patch.batch_with_episodes(True, True, episodes, movies, {3})
+        self.assertEqual(seen, [("episodes", {3}), ("movies", {3, 7})])
+        self.assertEqual(out["episodes"]["probed"], 1)
+        self.assertEqual(out["lookup"], {"fetched": 1})
+
+    def test_a_stopped_episode_pass_does_not_go_on_to_movies(self):
+        called = []
+        out = patch.batch_with_episodes(
+            True, True, lambda s: {"stopped": "time limit reached"},
+            lambda s: called.append(1) or {})
+        self.assertEqual(called, [])
+        self.assertEqual(out["lookup"], {})
+
+    def test_either_part_can_be_off(self):
+        out = patch.batch_with_episodes(False, True, None,
+                                        lambda s: {"lookup": {"fetched": 2}})
+        self.assertNotIn("episodes", out)
+        out = patch.batch_with_episodes(True, False, lambda s: {"probed": 1}, None)
+        self.assertEqual(out["lookup"], {})
+
+    def test_nightly_totals_include_episodes(self):
+        res = [{"episodes": {"probed": 2, "gained": 2, "errors": 1,
+                             "why": {"http 400": 1}, "broken": ["P"],
+                             "broken_ids": [9]},
+                "lookup": {"fetched": 1}, "measure": {"probed": 1}},
+               {"episodes": {}, "lookup": {}, "measure": {}}]
+        skips = []
+        it = iter(res)
+
+        def batch(skip):
+            skips.append(set(skip))
+            return next(it)
+
+        tot = patch.run_batches(batch, lambda: True)
+        self.assertEqual(tot["episodes"]["gained"], 2)
+        self.assertEqual(tot["episodes"]["why"], {"http 400": 1})
+        self.assertEqual(tot["episodes"]["broken"], ["P"])
+        self.assertEqual(skips[1], {9})
+        # A provider skipped after its breaker tripped is "not answering".
+        self.assertEqual(tot["ended"],
+                         "the rest is on providers that are busy or not answering")
+
+    def test_a_refused_wanted_set_stops_only_movies_while_episodes_progress(self):
+        res = iter([{"episodes": {"probed": 3}, "lookup": {"aborted": "wanted set absent"}},
+                    {"episodes": {"probed": 1}, "lookup": {"aborted": "wanted set absent"}},
+                    {"episodes": {}, "lookup": {"aborted": "wanted set absent"}}])
+        tot = patch.run_batches(lambda skip: next(res), lambda: True)
+        self.assertEqual(tot["batches"], 3)
+        self.assertEqual(tot["episodes"]["probed"], 4)
+        self.assertEqual(tot["lookup"]["aborted"], "wanted set absent")
+        self.assertTrue(tot["ended"].startswith("nothing done"))
+
+    def test_movies_only_totals_are_unchanged(self):
+        it = iter([{"lookup": {"fetched": 1}, "measure": {"probed": 1}},
+                   {"lookup": {}, "measure": {}}])
+        tot = patch.run_batches(lambda skip: next(it), lambda: True)
+        self.assertNotIn("episodes", tot)
+
+    def test_episode_progress_counts_as_progress(self):
+        self.assertEqual(patch._attempted({"episodes": {"probed": 2, "errors": 1}}), 3)
+
+
+class EpisodeWiringTests(unittest.TestCase):
+    def _fn(self, name):
+        tree = ast.parse(open(patch.__file__, encoding="utf-8").read())
+        return next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == name)
+
+    def test_episode_measuring_uses_the_shared_engine_and_its_own_store(self):
+        src = ast.unparse(self._fn("probe_episodes_impl"))
+        self.assertIn("_measure_chosen(chosen, dv_ids, stats, store_episode_probe,", src)
+        self.assertIn("take_whole_movies(per_episode, limit, allow_oversized=False)", src)
+        self.assertIn("held_last(_group_by_episode(fill) + _group_by_episode(dv), "
+                      "lambda r: r.held)", src)
+        self.assertLess(src.index("held_last("), src.index("take_whole_movies("))
+        self.assertIn("without_accounts(per_episode, busy_ids)", src)
+        self.assertIn("without_accounts(per_episode, down_ids)", src)
+        self.assertIn("if aid in skip:", src)
+
+    def test_scope_fails_closed(self):
+        src = ast.unparse(self._fn("probe_episodes_impl"))
+        self.assertIn("if not scope['episodes']:\n        return stats", src)
+        self.assertIn("stats['aborted'] = 'episode enrichment is off'", src)
+        self.assertIn("stats['aborted'] = 'stream probing is off'", src)
+
+    def test_the_run_goes_through_episodes_first(self):
+        self.assertIn("batch_with_episodes(", ast.unparse(self._fn("_run_enrichment")))
+
+    def test_install_and_uninstall_use_the_protocol(self):
+        self.assertIn("protocol_install(vod_tasks, 'batch_process_episodes', "
+                      "patched_batch_process_episodes, 'apps.vod.tasks')",
+                      ast.unparse(self._fn("install")))
+        self.assertIn("protocol_uninstall(vod_tasks, 'batch_process_episodes', "
+                      "patched_batch_process_episodes)",
+                      ast.unparse(self._fn("uninstall")))
+        self.assertNotIn("batch_process_episodes", ast.unparse(self._fn("_wrap")))
+
+    def test_settings_parse(self):
+        # The switch decides; the scope setting only picks which episodes.
+        self.assertEqual(patch._episode_mode(False, "watchlist"), "off")
+        self.assertEqual(patch._episode_mode(True, "Watchlist"), "watchlist")
+        self.assertEqual(patch._episode_mode(True, "bogus"), "tailored")
+        self.assertEqual(patch._episode_mode(True, "off"), "tailored")
+        self.assertEqual(patch._episode_mode(True, None), "tailored")
+        self.assertFalse(patch.DEFAULT_ENRICH_EPISODES)
+        self.assertEqual(patch._clamp_int("500", 5, 1, 50), 50)
+        self.assertEqual(patch._clamp_int("0", 5, 1, 50), 1)
+        self.assertEqual(patch._clamp_int(None, 5, 1, 50), 5)
+
+
+# --- the shared wrapping protocol ------------------------------------------- #
+
+def _stock(*args, **kwargs):
+    _stock.calls.append(args)
+    return "stock"
+
+
+_stock.__module__ = "apps.vod.tasks"
+
+
+class _Owner:
+    """Stands in for `apps.vod.tasks`."""
+
+
+def _protocol_neighbor(tag, log):
+    def w(*args, **kwargs):
+        log.append(tag)
+        return w.__wrapped__(*args, **kwargs)
+    w._plugin_wrap_tag = tag
+    w._plugin_wrap_self = w
+    return w
+
+
+def _legacy_neighbor(owner, log):
+    """Today's pattern: saves whatever it finds and calls it from a closure."""
+    orig = owner.batch_process_episodes
+
+    def w(*args, **kwargs):
+        log.append("legacy")
+        return orig(*args, **kwargs)
+    owner.batch_process_episodes = w
+    return w, orig
+
+
+class WrappingProtocolTests(unittest.TestCase):
+    """Correct alone, under or over another plugin's wrapper, through reloads,
+    and safe against a chain that loops back on itself."""
+
+    NAME = "batch_process_episodes"
+    W = staticmethod(patch.patched_batch_process_episodes)
+
+    def setUp(self):
+        _stock.calls = []
+        self.owner = _Owner()
+        self.owner.batch_process_episodes = _stock
+        self.carried = []
+        saved = {n: getattr(patch, n) for n in ("_carry_before", "_carry_after",
+                                                "is_enabled", "_ACTIVE",
+                                                "_carry_cycle_logged")}
+        saved_attrs = {k: getattr(self.W, k, None) for k in (
+            "__wrapped__", "_vodmerge_active", "_plugin_wrap_owner")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(patch, n, v)
+            for k, v in saved_attrs.items():
+                setattr(self.W, k, v)
+        self.addCleanup(restore)
+        patch._carry_before = lambda account, series: (
+            self.carried.append("before") or {"1": {"vod_merge": {}}})
+        patch._carry_after = lambda account, saved: self.carried.append("after") or 1
+        patch.is_enabled = lambda: True
+        patch._ACTIVE = True
+
+    def _install(self):
+        return patch.protocol_install(self.owner, self.NAME, self.W, "apps.vod.tasks")
+
+    def _uninstall(self):
+        return patch.protocol_uninstall(self.owner, self.NAME, self.W)
+
+    def _call(self):
+        return self.owner.batch_process_episodes("acct", "series", [])
+
+    def test_alone(self):
+        self._install()
+        self.assertIs(self.owner.batch_process_episodes, self.W)
+        self.assertIs(self.owner._plugin_stock_batch_process_episodes, _stock)
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(self.carried, ["before", "after"])
+        self.assertEqual(self._uninstall(), "top")
+        self.assertIs(self.owner.batch_process_episodes, _stock)
+
+    def test_installing_twice_never_wraps_twice(self):
+        self._install()
+        self._install()
+        self.assertIs(self.W.__wrapped__, _stock)
+        self._call()
+        self.assertEqual(self.carried, ["before", "after"])
+        self.assertEqual(len(_stock.calls), 1)
+
+    def test_reinstall_after_uninstall_reactivates(self):
+        self._install()
+        self._uninstall()
+        self._install()
+        self._call()
+        self.assertEqual(self.carried, ["before", "after"])
+
+    def test_the_stash_is_only_ever_the_stock_function(self):
+        log = []
+        nb = _protocol_neighbor("other", log)
+        nb.__wrapped__ = _stock
+        self.owner.batch_process_episodes = nb
+        self._install()
+        self.assertFalse(hasattr(self.owner, "_plugin_stock_batch_process_episodes"))
+
+    def _both_orders(self):
+        for ours_first in (True, False):
+            with self.subTest(ours_first=ours_first):
+                self.setUp()
+                log = []
+                nb = _protocol_neighbor("other", log)
+                if ours_first:
+                    self._install()
+                    nb.__wrapped__ = self.owner.batch_process_episodes
+                    self.owner.batch_process_episodes = nb
+                else:
+                    nb.__wrapped__ = self.owner.batch_process_episodes
+                    self.owner.batch_process_episodes = nb
+                    self._install()
+                yield ours_first, nb, log
+
+    def test_with_a_protocol_neighbor_in_either_order(self):
+        for _first, nb, log in self._both_orders():
+            self.assertEqual(self._call(), "stock")
+            self.assertEqual(log, ["other"])
+            self.assertEqual(self.carried, ["before", "after"])
+            # Reinstalling ours (a reload) must not wrap again.
+            self._install()
+            self._call()
+            self.assertEqual(log, ["other", "other"])
+            self.assertEqual(len(_stock.calls), 2)
+            self.assertEqual(self.carried, ["before", "after"] * 2)
+
+    def test_uninstall_in_either_position_keeps_the_neighbor(self):
+        for ours_first, nb, log in self._both_orders():
+            how = self._uninstall()
+            self.assertEqual(how, "unlinked" if ours_first else "top")
+            self.assertEqual(self._call(), "stock")
+            self.assertEqual(log, ["other"])
+            self.assertEqual(self.carried, [])
+
+    def test_a_legacy_neighbor_over_us(self):
+        self._install()
+        legacy, orig = _legacy_neighbor(self.owner, log := [])
+        self.assertIs(orig, self.W)
+        self.assertEqual(self._uninstall(), "deactivated")
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(log, ["legacy"])
+        self.assertEqual(self.carried, [], "a deactivated wrapper is a pass-through")
+        # And a later install finds us again rather than stacking a second copy.
+        self._install()
+        self._call()
+        self.assertEqual(self.carried, ["before", "after"])
+        self.assertIs(self.owner.batch_process_episodes, legacy)
+
+    def test_a_reload_under_a_legacy_neighbor_does_not_loop(self):
+        # Our install() runs again (a reload) while an older-style wrapper sits
+        # over us: wrapping again would put us on both sides of it.
+        self._install()
+        legacy, _orig = _legacy_neighbor(self.owner, log := [])
+        self._install()
+        self.assertIs(self.owner.batch_process_episodes, legacy)
+        self.assertIs(self.W.__wrapped__, _stock)
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(log, ["legacy"])
+        self.assertEqual(self.carried, ["before", "after"])
+
+    def test_replaced_outright_means_installed_again_on_top(self):
+        self._install()
+        self.owner.batch_process_episodes = _stock      # someone reset it
+        self._install()
+        self.assertIs(self.owner.batch_process_episodes, self.W)
+        self.assertIs(self.W.__wrapped__, _stock)
+        self._call()
+        self.assertEqual(self.carried, ["before", "after"])
+
+    def test_a_legacy_neighbor_under_us(self):
+        legacy, _orig = _legacy_neighbor(self.owner, log := [])
+        self._install()
+        self.assertFalse(hasattr(self.owner, "_plugin_stock_batch_process_episodes"))
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(log, ["legacy"])
+        self.assertEqual(self._uninstall(), "top")
+        self.assertIs(self.owner.batch_process_episodes, legacy)
+
+    def test_a_functools_copy_over_us_is_not_mistaken_for_us(self):
+        import functools
+        self._install()
+        log = []
+
+        @functools.wraps(self.W)
+        def copy(*args, **kwargs):
+            log.append("copy")
+            return self.W(*args, **kwargs)
+        self.owner.batch_process_episodes = copy
+        # It inherited our tag, but it is not a protocol link.
+        self.assertEqual(copy._plugin_wrap_tag, patch.WRAP_TAG)
+        self.assertFalse(patch._is_protocol_link(copy))
+        self._install()
+        self.assertIs(self.owner.batch_process_episodes, copy, "must not be spliced out")
+        self.assertEqual(self._uninstall(), "deactivated")
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(log, ["copy"])
+        self.assertEqual(self.carried, [])
+
+    def test_a_looping_chain_falls_back_to_stock_and_logs_once(self):
+        self._install()
+        owner = self.owner
+
+        def looper(*args, **kwargs):
+            return owner.batch_process_episodes(*args, **kwargs)
+        # Simulate a broken neighbor sitting under us that calls the TOP again.
+        self.W.__wrapped__ = looper
+        with self.assertLogs("plugins.dispatcharr_vod_merge", level="ERROR") as cm:
+            self.assertEqual(self._call(), "stock")
+            self.assertEqual(self._call(), "stock")
+        self.assertEqual(len([m for m in cm.output if "loops back" in m]), 1)
+
+    def test_a_loop_with_no_stash_raises_instead_of_recursing(self):
+        log = []
+        nb = _protocol_neighbor("other", log)
+        nb.__wrapped__ = _stock
+        self.owner.batch_process_episodes = nb
+        self._install()                         # no stash: first link was a wrapper
+        owner = self.owner
+        self.W.__wrapped__ = lambda *a, **k: owner.batch_process_episodes(*a, **k)
+        with self.assertLogs("plugins.dispatcharr_vod_merge", level="ERROR"):
+            with self.assertRaises(RuntimeError):
+                self._call()
+
+    def test_inactive_or_disabled_is_a_pure_pass_through(self):
+        self._install()
+        patch._ACTIVE = False
+        self.assertEqual(self._call(), "stock")
+        patch._ACTIVE = True
+        patch.is_enabled = lambda: False
+        self.assertEqual(self._call(), "stock")
+        self.assertEqual(self.carried, [])
+
+    def test_a_carry_fault_never_breaks_the_refresh(self):
+        self._install()
+
+        def boom(*a):
+            raise RuntimeError("db down")
+        patch._carry_before = boom
+        with self.assertLogs("plugins.dispatcharr_vod_merge", level="ERROR"):
+            self.assertEqual(self._call(), "stock")
+        patch._carry_before = lambda a, s: {"1": {}}
+        patch._carry_after = boom
+        with self.assertLogs("plugins.dispatcharr_vod_merge", level="ERROR"):
+            self.assertEqual(self._call(), "stock")
+
+    def test_core_errors_propagate_unchanged(self):
+        def failing(*a, **k):
+            raise ValueError("core")
+        failing.__module__ = "apps.vod.tasks"
+        self.owner.batch_process_episodes = failing
+        self._install()
+        with self.assertRaises(ValueError):
+            self._call()
+
+    def test_arguments_reach_core_exactly(self):
+        self._install()
+        self.owner.batch_process_episodes("a", "s", ["e"], "t", "r")
+        self.assertEqual(_stock.calls[-1], ("a", "s", ["e"], "t", "r"))
+        got = []
+        patch._carry_before = lambda a, s: got.append((a, s)) or {}
+        self.owner.batch_process_episodes(account="A", series="S", episodes_data=[])
+        self.assertEqual(got, [("A", "S")])
+
+
+class EpisodeStatusFormatTests(unittest.TestCase):
+    def setUp(self):
+        import plugin as plugin_mod
+        self.fmt = plugin_mod._format_episode_status
+        self.mod = plugin_mod
+
+    def test_off(self):
+        self.assertIn("off", self.fmt({"mode": "off"}))
+
+    def test_missing_signals_are_explained(self):
+        out = self.fmt({"mode": "tailored", "probe_movies": True,
+                        "played": "missing", "airing": "stale", "episodes": 0})
+        self.assertIn("no play record", out)
+        self.assertIn("stale", out)
+
+    def test_counts_per_provider(self):
+        out = self.fmt({"mode": "tailored", "probe_movies": True, "played": "ok",
+                        "played_shows": 2, "airing": "ok", "airing_shows": 9,
+                        "episodes": 40,
+                        "per_account": {"B": {"measure": 3, "dv": 1, "held": 1},
+                                        "A": {"measure": 0, "dv": 2, "held": 0}}})
+        self.assertIn("recently played shows: 2", out)
+        self.assertIn("airing shows: 9", out)
+        self.assertIn("A 0/2 | B 3/1 (1 held)", out)
+
+    def test_ffprobe_off_is_called_out(self):
+        out = self.fmt({"mode": "watchlist", "probe_movies": False, "played": "ok",
+                        "watchlist": "ok", "watchlist_shows": 5, "episodes": 1})
+        self.assertIn("ffprobe is off", out)
+        self.assertIn("watched shows: 5", out)
+
+    def test_last_run_line(self):
+        lp = {"state": "finished", "nightly": True,
+              "finished_at": "2030-01-02T03:04:05+00:00",
+              "result": {"episodes": {"gained": 4, "errors": 2,
+                                      "why": {"http 400": 2}, "held": 1}}}
+        line = self.mod._format_episode_run(lp)
+        self.assertIn("episodes +4 measured", line)
+        self.assertIn("mostly http 400", line)
+        self.assertIn("1 held for later", line)
+        self.assertEqual(self.mod._format_episode_run(None), "")
+
+    def test_enrichment_status_still_fits_with_episodes(self):
+        lp = {"state": "finished", "nightly": True,
+              "finished_at": "2030-01-02T03:04:05+00:00",
+              "result": {"batches": 999, "ended": "time limit reached",
+                         "lookup": {"got_essentials": 9999, "errors": 99},
+                         "measure": {"gained": 9999, "dv_found": 999,
+                                     "dv_no_fallback": 99, "errors": 99},
+                         "episodes": {"gained": 9999}}}
+        line = self.mod._format_last_run(lp)
+        self.assertIn("episodes +9999", line)
+
+    def test_an_episodes_only_run_is_not_reported_as_nothing_done(self):
+        lp = {"state": "finished", "finished_at": "2030-01-02T03:04:05+00:00",
+              "result": {"lookup": {"aborted": "enrichment is off"},
+                         "episodes": {"gained": 3}}}
+        self.assertIn("episodes +3", self.mod._format_last_run(lp))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

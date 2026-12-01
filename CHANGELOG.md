@@ -7,6 +7,49 @@ Everything through 0.8.3 landed during initial development against a single
 large live library; the entries below record *why* each change was needed, since
 several were driven by failures that were invisible from the outside.
 
+## 1.6.0 — 2026-11-30
+
+**New: episode enrichment.** Measures TV episode copies whose provider gives no
+video or audio details, so they can be ranked, and finds Dolby Vision copies no
+provider reports. Off by default (new **Enrich wanted episodes** switch, with
+**Episode enrichment scope** below it); needs ffprobe on.
+
+- **Upcoming episodes** covers the next few episodes of shows played recently
+  (from VOD Preferences 1.5+, counting from the furthest episode reached and
+  continuing into the next season) and the latest season of shows airing now
+  (from VOD Episode Sweep 1.3+). Each source is optional; with neither, nothing
+  runs. **Whole watchlist** covers every episode of every watched show, in step
+  across shows from season 1, with recently played shows first.
+- Runs inside the enrichment run, before movies, with the same budget, busy
+  check, breaker, dead-stream rules and held copies. A provider whose breaker
+  trips on episodes is skipped for movies in the same batch too.
+- Results go into the standard fields Dispatcharr serves for an episode copy
+  (`info.info.video` / `.audio`), filling only what the provider left out, so
+  other plugins and clients see them with no changes.
+- Dispatcharr rewrites an episode copy's stored details on every refresh, so
+  the plugin now also hooks `batch_process_episodes` to carry its measurements
+  across each refresh. This hook uses the shared wrapping protocol, so it is
+  safe alongside other plugins in any load order and through reloads.
+- New **Episode enrichment status** action, with its own nights estimate.
+  **Enrichment status**, now named **Movie enrichment status**, adds a short
+  episode count to the last-run line, and its nights estimate now includes the
+  episode copies measured ahead of the movies.
+- Nightly enrichment now also runs when only episode enrichment is on, so
+  **Enrich wanted movies nightly** is now **Enrich wanted movies and episodes
+  nightly**.
+
+**Changed:** the per-copy measuring loop is now shared by movies and episodes.
+Movie measuring behaves exactly as before.
+
+**Changed:** actions reordered and renamed for consistency: **Movie merge
+status** now comes before **Series merge status**, the two enrichment status
+actions sit together above **Enrich now**, and the preview button reads
+**Movie merge preview**.
+
+**Changed:** **Show status** is five short lines that fit the popup, instead
+of one long line cut off partway. It now also reports whether the episode
+carry-forward is installed; index sizes stay under **Series merge status**.
+
 ## 1.5.12 — 2026-10-26
 
 **Dispatcharr 0.33.0 category languages are now handled.** 0.33.0 can tag a

@@ -246,7 +246,11 @@ the other. Listed in the order the UI shows them.
 | **Variant edition pattern (regex)** | `[B&W]`, `[Black/White]`, `[Colorized]` | Matching entries are never merged (see below). |
 | **Enrich wanted movies** | off | Fetch audio/video details for every candidate copy of the movies in the wanted set file: provider details first, then — if enabled — ffprobe for what providers did not describe. |
 | **Movie wanted set file** | *(empty = off)* | Path, inside the container, to the file your `.strm` generator publishes listing the movies it syncs. See [Enriching the movies you sync](#enriching-the-movies-you-sync). |
-| **Enrich wanted movies nightly** | off | Runs **Enrich movies** automatically each night, repeating batches until nothing is left or the time limit is reached. See [Running it nightly](#running-it-nightly). |
+| **Enrich wanted episodes** | off | Measure TV episode copies whose provider gives no video or audio details, within the scope below. Needs ffprobe on. See [Enriching upcoming episodes](#enriching-upcoming-episodes). |
+| **Episode enrichment scope** | Upcoming episodes | **Upcoming episodes** (recently played shows and shows airing now) or **Whole watchlist** (every episode of every show VOD Episode Sweep watches). |
+| **Episodes ahead of the last one played** | 5 | For a recently played show, how many episodes after the furthest one reached, continuing into the next season. |
+| **Recently played (days)** | 14 | A show counts as recently played if an episode was played within this many days (1 to 60). |
+| **Enrich wanted movies and episodes nightly** | off | Runs **Enrich movies** automatically each night, repeating batches until nothing is left or the time limit is reached. See [Running it nightly](#running-it-nightly). |
 | **Nightly enrichment start hour (0-23)** | 1 | System timezone. A new hour takes effect after **Enable** or a restart. |
 | **Nightly enrichment time limit (minutes)** | 90 | No new lookup or measurement starts after this; the rest continues the next night. 1 to 720 — deliberately never unlimited. |
 | **Enrichment lookups per run** | 25 | Maximum number of movie copies one **Enrich movies** run looks up. 0 means no limit. |
@@ -448,13 +452,14 @@ it can go stale quietly.
 
 | Action | Does |
 | --- | --- |
-| **Show status** | Config, wrapper state, index sizes. |
-| **Series merge status** | Read-only, no provider calls. What would be merged for series, by which signal. Full list written to `series_status.json`. |
+| **Show status** | Five short lines: whether the plugin is active in this worker, what merges where, whether each guard is installed, and the nightly schedule. Index sizes are under **Series merge status**. |
 | **Movie merge status** | Read-only, no provider calls. What would be merged for movies and how much detail backlog is left. Full list written to `movie_status.json`. |
+| **Series merge status** | Read-only, no provider calls. What would be merged for series, by which signal. Full list written to `series_status.json`. |
 | **Preview adding accounts to movie merging** | Read-only, no provider calls. For each account not yet in *Limit movie merging to accounts*, what adding it would merge and how many synced movies would get a new Dispatcharr id. Affected titles written to `merge_whatif.json`. See [Adding another account](#adding-another-account). |
 | **Fetch movie details** | Runs the sweep manually, bounded by *Movie details per manual run*. |
-| **Enrichment status** | Read-only, no provider calls. How much of the wanted set resolves, how many copies still need a lookup or a measurement, and whether the last enrichment run is still going or how it ended. |
-| **Enrich movies** | Starts a background run: provider detail for the next batch of wanted copies, then analyzes any streams still without information with ffprobe (if enabled). Returns at once; the result appears under **Enrichment status**. |
+| **Movie enrichment status** | Read-only, no provider calls. How much of the wanted set resolves, how many copies still need a lookup or a measurement, and whether the last enrichment run is still going or how it ended. |
+| **Episode enrichment status** | Read-only, no provider calls. Which shows and episodes episode enrichment covers, where that comes from, how many copies are left per provider, roughly how many nights they need, and how the last run went for episodes. |
+| **Enrich movies and episodes** | Starts a background run: episodes in scope first (if enabled), then provider detail for the next batch of wanted movie copies, then analyzes any movie streams still without information with ffprobe (if enabled). Returns at once; the result appears under **Movie enrichment status**. |
 | **Show injection log** | The audit trail. |
 | **Clear injection log** | Resets it. |
 
@@ -685,7 +690,7 @@ title, directly per copy, and measures what that could not fill if you have
 turned measuring on (below). Each run takes the next batch, in the background;
 run it again to continue.
 
-**Run Enrichment status first.** It makes no provider calls and tells you how
+**Run Movie enrichment status first.** It makes no provider calls and tells you how
 many titles resolve, how many copies they have between them, and how many still
 need a lookup — so you know the size of the job before starting one.
 
@@ -733,7 +738,7 @@ failing that, by `name`, but only when exactly one movie has that name. A
 `resolved_tmdb_id` is never used on its own — it came from a lookup nobody
 verified — so it can only confirm a match the other two made, and if it
 disagrees, the entry is skipped. Entries that cannot be matched are skipped and
-counted in **Enrichment status**; they are expected after a catalog change and
+counted in **Movie enrichment status**; they are expected after a catalog change and
 come back with your tool's next sync.
 
 ### What it refuses to do
@@ -777,7 +782,7 @@ media and holds a provider connection slot for several seconds, competing with
 playback for it. The batch size defaults to three for that reason.
 
 Enrichment **runs in the background**: the button returns immediately, and the
-result of both steps appears under **Enrichment status** (and in the log as
+result of both steps appears under **Movie enrichment status** (and in the log as
 `[VOD-MERGE] stream probe:` for the measuring step). The record of the last run
 is kept in Dispatcharr's database, so it survives a plugin upgrade. Only one
 enrichment run is ever active — starting another while one is going reports that
@@ -790,7 +795,7 @@ and a playing stream cannot coexist — you may lose the measurement, the
 playback, or both. So before every measurement the plugin asks Dispatcharr the
 same question it asks before admitting a viewer: does this account have a free
 slot? If not, that account is skipped for the rest of the run, nothing is
-recorded against its copies, and **Enrichment status** names it. Its copies do
+recorded against its copies, and **Movie enrichment status** names it. Its copies do
 not count toward the run's batch, so the measurements go to providers that are
 free. On a
 one-connection account that means it is only ever measured while nothing is
@@ -809,7 +814,7 @@ rather than as "this stream has nothing", so a collision costs you a retry and
 not a permanently unmeasurable copy.
 
 A failed measurement is recorded with a short reason — for example `http 404`,
-`connection refused` or `timeout` — and **Enrichment status** shows the most
+`connection refused` or `timeout` — and **Movie enrichment status** shows the most
 common one. The provider's own error text is never kept, because it includes
 the stream URL, and with it the account's credentials.
 
@@ -826,7 +831,7 @@ can no longer serve, and the same dead file may answer `400` one week and a
 server error the next. A copy that fails like this twice in a row is **dead**:
 it is retried every 30 days instead of every week, in case the provider fixes
 it. A stream that never answers at all gets there too: once it has been held
-three runs in a row (above), its next failure makes it dead. **Enrichment status** shows dead copies per provider as a third number,
+three runs in a row (above), its next failure makes it dead. **Movie enrichment status** shows dead copies per provider as a third number,
 `left lookup/measure/dead`, once there are any.
 
 If several measurements against one provider fail in a row, the rest are
@@ -835,7 +840,7 @@ repeated failure says the provider is not answering, not that each individual
 stream is bad. The copies involved are **held**: moved to the back of the queue,
 so a few streams that keep failing cannot block everything behind them. A copy
 held three runs in a row is treated as a bad stream after all and waits the
-normal week. **Enrichment status** reports how many copies the last run held.
+normal week. **Movie enrichment status** reports how many copies the last run held.
 
 ### Faster on a large wanted set
 
@@ -857,9 +862,9 @@ without a single one carrying video and audio, its remaining copies are marked
 as looked up — no request is made — and go straight to measuring, which is
 where they were always going to end up. The rule learns from what each account
 actually returns, so an account that describes even a few of its copies keeps
-being looked up. **Enrichment status** marks such accounts with `*`.
+being looked up. **Movie enrichment status** marks such accounts with `*`.
 
-**Enrichment status** estimates the nights a backlog needs from each account's
+**Movie enrichment status** estimates the nights a backlog needs from each account's
 own results so far: how often its lookups fill a copy, and therefore how many
 measurements are still to come, with measuring time set by the busiest
 provider rather than the total.
@@ -879,7 +884,7 @@ night, and those failures are not recorded as errors either; the copies are
 held for the back of the queue, as on the measuring side. Recording them would
 put every copy that happened to be queued during the outage into a week-long
 retry wait. An isolated failure on a provider that is otherwise answering is still
-recorded and retried after a week, as before. **Enrichment status** names any
+recorded and retried after a week, as before. **Movie enrichment status** names any
 provider skipped or stopped this way.
 
 ### Checking 4K copies for Dolby Vision
@@ -907,10 +912,10 @@ copies were DV and how many of those have no fallback layer.
 
 ### Running it nightly
 
-Turn on **Enrich wanted movies nightly** and enrichment runs by itself at
+Turn on **Enrich wanted movies and episodes nightly** and enrichment runs by itself at
 **Nightly enrichment start hour**. Each night it repeats the same batches **Enrich
 movies** runs — lookups first, then measurements — until one of these happens,
-and **Enrichment status** says which:
+and **Movie enrichment status** says which:
 
 - **the time limit is reached** — the normal end of a night while there is a
   backlog; the rest continues the next night;
@@ -925,15 +930,106 @@ measuring of a busy provider, and the same lock. If a manual run is going when
 the timer fires, the nightly run does nothing that night rather than queuing
 behind it.
 
-**Enrichment status** shows roughly how many nights the current backlog needs at
+**Movie enrichment status** shows roughly how many nights the current backlog needs at
 the current settings — an estimate, not a promise, but enough that a large
 wanted set never turns into weeks of nightly provider traffic by surprise.
+Episodes are measured first each night, so that estimate includes the episode
+copies waiting ahead of the movies; **Episode enrichment status** shows the
+nights for the episodes alone.
 
 Pick an hour clear of anything else that uses your providers: backups, the
 nightly merge sweep, provider refreshes, and recordings. The start hour is
 written into Dispatcharr's scheduler only on **Enable** or a restart; turning the
 feature off takes effect at once, because the run checks the switch when it
 fires.
+
+## Enriching upcoming episodes
+
+The same measuring, for TV. Most providers describe their episodes. One that
+does not leaves VOD Preferences comparing a known copy with an unknown one, and
+an unknown copy can be anything, including a 4K Dolby Vision copy nobody can see
+until something measures it.
+
+Turn on **Enrich wanted episodes** (and ffprobe), and each enrichment run measures
+episode copies with no video size or no audio, **before** movies. Copies the
+provider describes as 4K get a Dolby Vision check too, under **Also ffprobe 4K
+copies for Dolby Vision**. The same budget, busy-provider check, breaker,
+dead-stream rules and held copies apply as for movies.
+
+### Which episodes
+
+Under **Episode enrichment scope**, **Upcoming episodes** (the default) covers what is about to be watched:
+
+- **Shows you played recently:** the next few episodes after the furthest one
+  you reached (**Episodes ahead of the last one played**), continuing into the
+  next season. If you last watched S1E10 of a 12-episode season and look 5
+  ahead, that is S1E11, S1E12 and S2E1 to S2E3. Comes from
+  [VOD Preferences](https://github.com/andyj682/dispatcharr_vod_preferences)
+  1.5 or later, which records what you play.
+- **Shows airing now:** their latest season. After a one-time catch-up, that is
+  just each week's new episodes. Comes from
+  [VOD Episode Sweep](https://github.com/andyj682/dispatcharr_vod_episode_sweep)
+  1.3 or later, which tracks airing schedules. A show whose next episode is
+  only due soon is left out until it airs.
+
+Each source is optional. Without VOD Preferences there are no played shows;
+without VOD Episode Sweep (or with its airing priority off) there are no airing
+shows; without either, nothing runs. **Episode enrichment status** says which
+sources are in use. An airing list more than about two days old (sweeps
+stopped) is treated as missing, not trusted.
+
+**Whole watchlist** covers every episode of every show VOD Episode Sweep
+watches, starting from season 1 and working through all shows in step (each
+show's next few episodes before any show goes deeper), with recently played
+shows still first. On a library where one provider describes nothing this is a
+long queue: weeks of nightly runs to clear, then only new episodes. That is the
+point of the setting, so it is never the default.
+
+Specials (season 0) are not included. An episode the provider has not listed
+yet simply enters the window on a later night, once a refresh lists it.
+
+### Where the measurements go
+
+Into the fields Dispatcharr itself keeps for an episode copy and hands to
+clients: the video and audio blocks of the copy's episode info (`info.info`).
+Only what the provider left out is filled in, and anything the provider sent
+always wins. So VOD Preferences, your client, and any other plugin see the
+measurements without knowing this plugin exists.
+
+There is one catch: **Dispatcharr rewrites an episode copy's stored details
+every time the show is refreshed**, which happens daily for watched shows and
+whenever a show is opened. This plugin therefore carries its measurements
+across each refresh: just before Dispatcharr rewrites a show's copies, it notes
+which ones it measured, and puts the measurements back right after, by the same
+fill-in rule. If a provider starts describing a copy itself, its values win
+from then on. If the plugin is turned off, the measurements disappear at each
+show's next refresh, and a copy that loses them some other way is simply
+measured again on a later night.
+
+### Timing
+
+Episodes run first in each enrichment run, with the same time limit. New
+episodes appear in Dispatcharr when a show is refreshed, which for watched shows
+is VOD Episode Sweep's daily sweep. **Schedule nightly enrichment after that
+sweep has finished**, so a new episode is measured the same day it is listed.
+An enrichment run before the sweep still works; new episodes are just measured
+a night later.
+
+### For other plugins
+
+Measurements are written to the standard fields, so a reader needs nothing from
+this plugin:
+
+| Where | What | When |
+| --- | --- | --- |
+| Episode copy: `custom_properties.info.info.video` / `.audio` | ffprobe-style blocks; the video block carries the Dolby Vision record (`side_data_list`) when there is one | Only filled where the provider left them out. A Dolby Vision record is added to a provider's own video block that has none |
+| Movie copy: `custom_properties.detailed_info.video` / `.audio` | The same | The same rule |
+
+`custom_properties.ffprobe_info` (the whole measurement) and
+`custom_properties.vod_merge` (when it was measured and how that went) are this
+plugin's own bookkeeping, not a contract. A missing Dolby Vision record means
+**unknown**, not "no Dolby Vision": the copy may never have been measured. And
+without this plugin, an episode copy's fields hold only what its provider sent.
 
 ## Surviving an empty provider listing
 

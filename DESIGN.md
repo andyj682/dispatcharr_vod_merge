@@ -785,6 +785,82 @@ The timer is written into Dispatcharr's scheduler on Enable and at startup, the
 same as the merge sweep's. Rather than leave a switched-off feature running
 until the next restart, the task re-reads the switch when it fires.
 
+## Episode enrichment (1.6.0)
+
+### Scope: what is about to be watched, from other plugins' public records
+
+Every episode of every watched show is too many to measure: on the library this
+was built for, copies with no details at all were a large share of every
+show, almost all from one provider. The default scope is what is about to be watched:
+the next few episodes of shows played recently (VOD Preferences' played-shows
+record), and the latest season of shows airing now (VOD Episode Sweep's
+`airing` field). Both are public, read-only, versioned records documented in
+those plugins' READMEs, and both are optional. A missing, stale or
+unrecognized record is "no signal" for that part of the scope, never "measure
+everything": the same fail-closed rule as the movie wanted set.
+
+"Next N" counts from the furthest episode reached, not the latest played, so a
+rewatch does not drag the window backward, and it crosses season boundaries.
+Airing shows contribute their latest season: after the first night that is just
+the new episodes. The whole-watchlist mode exists for someone who knowingly
+wants the long queue; it walks shows in step so each show's early episodes are
+covered before any one show is finished, the same reasoning as completing whole
+movies before moving on.
+
+### Storage: the standard fields, carried across refreshes
+
+Results go where core keeps an episode copy's details and serves them to
+clients, `info.info.video` / `.audio`, filling only what the provider left out.
+Any reader of those fields, including VOD Preferences and DV-aware plugins,
+works with no knowledge of this one; the cross-plugin dependency is only that
+the standard fields are accurate.
+
+The cost is a hook. Core's `batch_process_episodes` replaces each copy's
+`custom_properties` wholesale (the movie path merges), and the Episode row's as
+well, so nothing written there survives a refresh. Three designs were weighed:
+
+1. **A store of our own, re-applied after each refresh.** Durable, but a plugin
+   cannot add a table, and one large settings row rewritten per batch scales
+   badly.
+2. **A store readers read directly.** No hook, but a permanent private data
+   contract with every reader, each needing a fallback.
+3. **Carry forward.** Before core runs, note which of the show's copies on that
+   account hold our data; after, put it back through the same fill-in rule.
+
+We use 3. It needs no store, the data stays in the standard place, and its
+failure mode is cheap: if the data is lost some other way (a core write path we
+do not hook, a refresh racing a probe's write), the copy looks unmeasured again
+and is measured on a later night. A loss costs one probe, never a wrong
+ranking. A provider that starts describing a copy wins automatically, because
+the fill-in rule never overwrites.
+
+`batch_process_episodes` is called as a module global from
+`refresh_series_episodes`, which every refresh path uses (UI, XC endpoint,
+episode_sweep's batch task), so one binding site covers all of them.
+
+### The shared wrapping protocol, first used here
+
+This is the first hook in this plugin installed with the protocol the plugins
+agreed for functions more than one of them may wrap: the next function is read
+from `__wrapped__` at call time, install is idempotent over the whole chain,
+uninstall unlinks rather than restores, a stock function is stashed once by
+whoever finds it unwrapped, and a re-entry guard falls back to it if a chain
+ever loops. One addition, found by this plugin's tests: an older-style wrapper
+installed over ours hides us from the protocol's chain walk, so a reinstall (a
+reload) would have wrapped again on top of it and made the chain loop. Install
+therefore first checks whether our wrapper is still reachable from the top,
+following plain wrappers' closures as well as `__wrapped__`, and if so
+reactivates it in place. The other hooks keep the old pattern until their next
+change; none is shared today.
+
+### Order and budget
+
+Episodes run first in each enrichment batch: they are what someone is about to
+watch, and in the default scope there are few. They share the batch budget and
+lock with movies, and a provider whose breaker trips on episodes is skipped for
+the movies in the same batch, since it is the same provider. A refused wanted
+set stops only the movie part while episodes are still making progress.
+
 ## Previewing an account before adding it
 
 Scope is a setting whose undo is itself a change: adding an account merges at

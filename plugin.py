@@ -68,6 +68,40 @@ except Exception:  # never break app startup because of the plugin
 # renders as static text outside the popup, and the file itself holds the detail.
 
 
+def _format_status(d):
+    """Show status in five short lines; the popup keeps only a few hundred
+    characters. Index sizes are under 'Series merge status'."""
+    def scope(on, accounts):
+        if not on:
+            return "off"
+        return "on, " + (", ".join(accounts) if accounts else "all accounts")
+
+    def guard(name, on, installed):
+        if not on:
+            return f"{name} OFF"
+        return name if installed else f"{name} NOT INSTALLED"
+
+    lines = [
+        ("DRY RUN -- " if d["dry_run"] else "")
+        + ("active" if d["active"] else "NOT ACTIVE")
+        + f" in pid {d['pid']} (one worker; the scan runs in a Celery child)",
+        f"series: {scope(d['merge_series'], d['series_accounts'])} | "
+        f"movies: {scope(d['merge_movies'], d['movie_accounts'])}",
+        "guards: " + ", ".join(guard(*g) for g in d["guards"]),
+        f"approvals {d['approvals']}, never merge {d['denylist']}, "
+        f"log {d['logged']}",
+    ]
+    nightly = "nightly: details " + (
+        f"{d['details_hour']:02d}:00" if d["details_hour"] is not None else "off")
+    nightly += ", enrichment " + (
+        f"{d['enrich_hour']:02d}:00 ({' + '.join(d['enrich_kinds'])})"
+        if d["enrich_hour"] is not None else "off")
+    if d.get("queue"):
+        nightly += f", queue '{d['queue']}'"
+    lines.append(nightly)
+    return "\n".join(lines)
+
+
 def _format_preview(report):
     tally = report.get("tally") or {}
     tiers = report.get("tiers") or {}
@@ -155,7 +189,7 @@ def _format_last_run(lp):
             f": {lp['error']}" if lp.get("error") else "")
     res = lp.get("result") or {}
     look = res.get("lookup") or {}
-    if look.get("aborted"):
+    if look.get("aborted") and not res.get("episodes"):
         return f"last {kind} {when}: nothing done -- {look['aborted']}"
     # A nightly run says how far it got and why it ended -- "time limit" is
     # the normal end of a night with a backlog.
@@ -196,7 +230,109 @@ def _format_last_run(lp):
     stopped = look.get("stopped") or (meas or {}).get("stopped")
     if stopped and stopped != res.get("ended"):
         parts.append(f"stopped: {stopped}")
+    ep = res.get("episodes")
+    if ep and not ep.get("aborted"):
+        # Details are under 'Episode enrichment status'; the popup here is nearly full.
+        parts.append(f"episodes +{ep.get('gained', 0)}")
     return f"last {kind} {when}{how}: " + ", ".join(parts)
+
+
+_EPISODE_MODE_TEXT = {
+    "off": "off",
+    "tailored": "upcoming episodes",
+    "watchlist": "whole watchlist",
+}
+
+_SIGNAL_TEXT = {
+    "played": {
+        "missing": "no play record (needs VOD Preferences 1.5+, or nothing "
+                   "played yet)",
+        "unknown version": "play record in a format this version can't read",
+    },
+    "airing": {
+        "missing": "no airing data (needs VOD Episode Sweep 1.3+ with airing "
+                   "priority on, after its first sweep)",
+        "stale": "airing data is stale (no sweep in over two days)",
+        "unknown version": "airing data in a format this version can't read",
+    },
+    "watchlist": {
+        "missing": "no watchlist (needs VOD Episode Sweep)",
+    },
+}
+
+
+def _signal_line(name, label, state, count):
+    if state == "ok":
+        return f"{label}: {count}"
+    return f"{label}: " + _SIGNAL_TEXT.get(name, {}).get(state, state)
+
+
+def _format_episode_run(lp):
+    """One line on the episode part of the last enrichment run, or ''."""
+    if not lp or lp.get("state") != "finished":
+        return ""
+    ep = (lp.get("result") or {}).get("episodes")
+    if not ep:
+        return ""
+    kind = "nightly" if lp.get("nightly") else "run"
+    when = _short_day(lp.get("finished_at") or lp.get("started_at"))
+    if ep.get("aborted"):
+        return f"last {kind} {when}: episodes skipped -- {ep['aborted']}"
+    parts = [f"+{ep.get('gained', 0)} measured"]
+    if ep.get("dv_found"):
+        parts.append(f"DV {ep['dv_found']} ({ep.get('dv_no_fallback', 0)} no-fallback)")
+    reasons = ep.get("why") or {}
+    errors = ep.get("errors", 0)
+    top = max(reasons.items(), key=lambda kv: (kv[1], kv[0]))[0] if reasons else None
+    parts.append(f"{errors} errors" + (f", mostly {top}" if errors and top else ""))
+    if ep.get("broken"):
+        why = ep.get("broken_why") or {}
+        parts.append("stopped measuring: " + ", ".join(
+            f"{n} ({why[n]})" if why.get(n) else n for n in ep["broken"]))
+    if ep.get("busy"):
+        parts.append("busy: " + ", ".join(ep["busy"]))
+    if ep.get("held"):
+        parts.append(f"{ep['held']} held for later")
+    return f"last {kind} {when}: episodes " + ", ".join(parts)
+
+
+def _format_episode_status(st):
+    mode = st.get("mode") or "off"
+    if mode == "off":
+        return ("Episode enrichment is off. Turn it on with the 'Enrich "
+                "wanted episodes' setting.")
+    lines = [f"episode enrichment: {_EPISODE_MODE_TEXT.get(mode, mode)}"]
+    if not st.get("probe_movies"):
+        lines.append("ffprobe is off, so nothing is measured -- turn on "
+                     "'Use ffprobe to analyze streams with no provider details'.")
+    lines.append(_signal_line("played", "recently played shows",
+                              st.get("played"), st.get("played_shows", 0)))
+    if mode == "tailored":
+        lines.append(_signal_line("airing", "airing shows",
+                                  st.get("airing"), st.get("airing_shows", 0)))
+    else:
+        lines.append(_signal_line("watchlist", "watched shows",
+                                  st.get("watchlist"), st.get("watchlist_shows", 0)))
+    nights = st.get("nights")
+    lines.append(f"episodes in scope: {st.get('episodes', 0)}"
+                 + (f" | ~{nights} night{'' if nights == 1 else 's'}"
+                    if nights else ""))
+    per = st.get("per_account") or {}
+    if per:
+        cells = []
+        for name in sorted(per):
+            slot = per[name]
+            cell = f"{name} {slot.get('measure', 0)}/{slot.get('dv', 0)}"
+            if slot.get("held"):
+                cell += f" ({slot['held']} held)"
+            cells.append(cell)
+        lines.append("left measure/DV check: " + " | ".join(cells))
+    elif st.get("episodes"):
+        lines.append("nothing left to measure")
+    run = _format_episode_run(st.get("last_run"))
+    if run:
+        lines.append(run)
+    return "\n".join(lines)
 
 
 def _format_whatif(rep):
@@ -248,11 +384,11 @@ def _format_log(data, limit=60):
 class Plugin:
     # UI title only; "Dispatcharr" is redundant inside the Dispatcharr UI.
     name = "VOD Merge & Enrich"
-    version = "1.5.12"
+    version = "1.6.0"
     description = (
         "Merges duplicate VOD titles from providers that omit TMDB ids, by "
         "matching other details to an existing title. Adds video and audio specs "
-        "for a given list of movies. Works only with XC accounts."
+        "for a given list of movies and for upcoming TV episodes. Works only with XC accounts."
     )
     author = "andyj682"
     help_url = "https://github.com/andyj682/dispatcharr_vod_merge"
@@ -433,7 +569,7 @@ class Plugin:
                 "Fetch available audio/video details for every candidate copy "
                 "of the movies in the wanted set file below (first by fetching "
                 "provider details, and if necessary/enabled below, analyzing "
-                "streams with ffprobe). Use \"Enrichment status\" first to see "
+                "streams with ffprobe). Use \"Movie enrichment status\" first to see "
                 "the size."
             ),
         },
@@ -444,13 +580,61 @@ class Plugin:
             "default": "",
             "help_text": (
                 "Path, inside the container, to the list of wanted movies. See "
-                "README for details on the format. Blank disables enrichment. "
+                "README for details on the format. Blank disables movie enrichment. "
                 "If the file is missing, stale or malformed, nothing happens."
             ),
         },
         {
+            "id": "enrich_episodes",
+            "label": "Enrich wanted episodes",
+            "type": "boolean",
+            "default": False,
+            "help_text": (
+                "Use ffprobe on TV episode copies whose provider gives no video "
+                "or audio details, tailored to the scope in \"Episode "
+                "enrichment scope\" below. Needs the \"Use ffprobe\" option on."
+            ),
+        },
+        {
+            "id": "episode_mode",
+            "label": "Episode enrichment scope",
+            "type": "select",
+            "default": "tailored",
+            "help_text": (
+                "If you have VOD Episode Sweep 1.3+, you can limit enrichment "
+                "to shows on your watchlist or shows on your watchlist with "
+                "upcoming episodes. With VOD Preferences 1.5+, you can also "
+                "include episodes of shows you've recently watched."
+            ),
+            "options": [
+                {"value": "tailored",
+                 "label": "Upcoming episodes (recently played + airing shows)"},
+                {"value": "watchlist", "label": "Whole watchlist (every episode)"},
+            ],
+        },
+        {
+            "id": "episode_ahead",
+            "label": "Episodes ahead of the last one played",
+            "type": "number",
+            "default": 5,
+            "help_text": (
+                "How many episodes after the furthest one reached to measure "
+                "for a recently played show, continuing into the next season."
+            ),
+        },
+        {
+            "id": "episode_played_days",
+            "label": "Recently played (days)",
+            "type": "number",
+            "default": 14,
+            "help_text": (
+                "A show counts as recently played if one of its episodes was "
+                "played within this many days (up to 60)."
+            ),
+        },
+        {
             "id": "enrich_nightly",
-            "label": "Enrich wanted movies nightly",
+            "label": "Enrich wanted movies and episodes nightly",
             "type": "boolean",
             "default": False,
             "help_text": (
@@ -595,16 +779,6 @@ class Plugin:
             "button_variant": "outline",
         },
         {
-            "id": "preview",
-            "label": "Series merge status",
-            "description": "What would be merged for SERIES on the next scan, "
-                           "and by which signal. Read-only, no provider calls. "
-                           "The full list is written to series_status.json in "
-                           "the plugin's config folder.",
-            "button_label": "Series status",
-            "button_variant": "outline",
-        },
-        {
             "id": "movie_status",
             "label": "Movie merge status",
             "description": "What would be merged for MOVIES on the next scan, "
@@ -616,6 +790,16 @@ class Plugin:
             "button_variant": "outline",
         },
         {
+            "id": "preview",
+            "label": "Series merge status",
+            "description": "What would be merged for SERIES on the next scan, "
+                           "and by which signal. Read-only, no provider calls. "
+                           "The full list is written to series_status.json in "
+                           "the plugin's config folder.",
+            "button_label": "Series status",
+            "button_variant": "outline",
+        },
+        {
             "id": "merge_whatif",
             "label": "Preview adding accounts to movie merging",
             "description": "For each account not in 'Limit movie merging to "
@@ -623,7 +807,7 @@ class Plugin:
                            "synced movies would get a new Dispatcharr id. "
                            "Read-only, no provider calls. The affected titles "
                            "are written to merge_whatif.json.",
-            "button_label": "Preview",
+            "button_label": "Movie merge preview",
             "button_variant": "outline",
         },
         {
@@ -638,22 +822,34 @@ class Plugin:
         },
         {
             "id": "enrich_status",
-            "label": "Enrichment status",
+            "label": "Movie enrichment status",
             "description": "Read the wanted-set file and report how many of its "
                            "movies resolve, how many candidate copies they have, "
                            "and how many still need a provider lookup. Makes no "
                            "provider calls -- safe to run any time.",
-            "button_label": "Enrichment status",
+            "button_label": "Movie enrichment status",
+            "button_variant": "outline",
+        },
+        {
+            "id": "episode_status",
+            "label": "Episode enrichment status",
+            "description": "Which shows and episodes episode enrichment covers "
+                           "right now, where that comes from, and how many "
+                           "copies are left to measure per provider. Makes no "
+                           "provider calls -- safe to run any time.",
+            "button_label": "Episode enrichment status",
             "button_variant": "outline",
         },
         {
             "id": "enrich_now",
-            "label": "Enrich movies",
-            "description": "Fill in video and audio for the next batch of "
-                           "wanted copies: provider detail first, then analyze "
+            "label": "Enrich movies and episodes",
+            "description": "Fill in video and audio for the next batch: "
+                           "episodes in scope first (if enabled), then wanted "
+                           "movie copies, provider detail first, then analyze "
                            "any streams still without information (if "
-                           "enabled). Runs in the background; 'Enrichment "
-                           "status' shows the result. Resumable, so run it "
+                           "enabled). Runs in the background; 'Movie "
+                           "enrichment status' and 'Episode enrichment "
+                           "status' show the result. Resumable, so run it "
                            "again to continue.",
             "button_label": "Enrich now",
             "button_variant": "filled",
@@ -708,40 +904,42 @@ class Plugin:
         if action == "status":
             import os
             cfg = _patch._load_config(force=True)
-            idx = _patch._get_indexes(force=True)
             log = _patch.get_log()
-            return {
-                "status": "ok",
-                "message": (
-                    f"active={_patch._ACTIVE} in worker pid={os.getpid()} "
-                    f"(reflects ONE worker; check logs for all pids -- the scan "
-                    f"runs in a Celery child). "
-                    f"dry_run={cfg['dry_run']}, "
-                    f"merge_series={cfg['merge_series']}, "
-                    f"merge_movies={cfg['merge_movies']}, "
-                    # Reported separately because it is invisible when working:
-                    # nothing bad happening looks exactly like never firing.
-                    f"protect_merges={cfg['protect_merges']}"
-                    f"{'' if _patch._orig_handle_movie_id_conflicts else ' (NOT INSTALLED in this worker)'}, "
-                    # Invisible when working, for the same reason.
-                    f"preserve_detail={cfg['preserve_detail']}"
-                    f"{'' if _patch._orig_refresh_movie_advanced_data else ' (NOT INSTALLED in this worker)'}, "
-                    # And again: a cleanup that never had to be refused looks
-                    # identical to a guard that was never installed.
-                    f"protect_prune={cfg['protect_prune']}"
-                    f"{'' if _patch._orig_cleanup_orphaned_vod_content else ' (NOT INSTALLED in this worker)'}, "
-                    f"series_accounts={sorted(cfg['accounts']) or '<all>'}, "
-                    f"movie_accounts={sorted(cfg['movie_accounts']) or '<all>'}, "
-                    f"denylist={len(cfg['denylist'])}, "
-                    f"approvals={len(cfg['approvals'])}, "
-                    f"poster_index={len(idx['poster'])} ({len(idx['poster_amb'])} amb), "
-                    f"plot_index={len(idx['plot'])} ({len(idx['plot_amb'])} amb), "
-                    f"nightly_sweep={cfg['scheduled_sweep']}"
-                    + (f" at {cfg['sweep_hour']:02d}:00 on queue '{cfg['schedule_queue']}'"
-                       if cfg['scheduled_sweep'] else "")
-                    + f", logged={len(log.get('entries') or [])}"
-                ),
-            }
+            return {"status": "ok", "message": _format_status({
+                "active": _patch._ACTIVE,
+                "pid": os.getpid(),
+                "dry_run": cfg["dry_run"],
+                "merge_series": cfg["merge_series"],
+                "series_accounts": sorted(cfg["accounts"]),
+                "merge_movies": cfg["merge_movies"],
+                "movie_accounts": sorted(cfg["movie_accounts"]),
+                # Each guard is invisible when working -- nothing bad
+                # happening looks exactly like never firing -- so say whether
+                # it is in this worker's call chain.
+                "guards": [
+                    ("merges", cfg["protect_merges"],
+                     bool(_patch._orig_handle_movie_id_conflicts)),
+                    ("detail", cfg["preserve_detail"],
+                     bool(_patch._orig_refresh_movie_advanced_data)),
+                    ("prune", cfg["protect_prune"],
+                     bool(_patch._orig_cleanup_orphaned_vod_content)),
+                    ("episode carry", True, _patch.episode_carry_installed()),
+                ],
+                "approvals": len(cfg["approvals"]),
+                "denylist": len(cfg["denylist"]),
+                "logged": len(log.get("entries") or []),
+                "details_hour": (cfg["sweep_hour"] if cfg["scheduled_sweep"]
+                                 else None),
+                "enrich_hour": (cfg["enrich_hour"]
+                                if cfg["enrich_nightly"]
+                                and _patch.enrichment_wanted(cfg) else None),
+                "enrich_kinds": [k for k, on in (
+                    ("movies", cfg["enrich_movies"]),
+                    ("episodes", _patch.episodes_wanted(cfg))) if on],
+                "queue": (cfg["schedule_queue"]
+                          if cfg["schedule_queue"] != _patch.DEFAULT_SCHEDULE_QUEUE
+                          else None),
+            })}
 
         if action == "preview":
             try:
@@ -842,7 +1040,17 @@ class Plugin:
                         "report": st}
             except Exception as exc:
                 logger.exception("[VOD-MERGE] enrich_status failed")
-                return {"status": "error", "message": f"Enrichment status failed: {exc}"}
+                return {"status": "error", "message": f"Movie enrichment status failed: {exc}"}
+
+        if action == "episode_status":
+            try:
+                st = _patch.episode_enrich_status()
+                return {"status": "ok", "message": _format_episode_status(st),
+                        "report": st}
+            except Exception as exc:
+                logger.exception("[VOD-MERGE] episode_status failed")
+                return {"status": "error",
+                        "message": f"Episode enrichment status failed: {exc}"}
 
         if action == "enrich_now":
             # Enqueue only. Lookups run about a second each and a measurement
